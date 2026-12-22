@@ -14,6 +14,10 @@
 - **外观与体验**：浅色 / 深色主题一键切换（初始跟随系统）、高分屏 DPI 适配、后台线程处理保持界面响应、自定义应用图标。
 - **跨会话记忆**：音频文件列表与界面语言选择会自动保存，重新打开后恢复。
 
+<img width="1392" height="924" alt="image" src="https://github.com/user-attachments/assets/f761a2f1-3086-458b-8178-5d5c270625b7" />
+<img width="1384" height="392" alt="image" src="https://github.com/user-attachments/assets/c6285ab1-c5fe-40ea-940c-e2596d36767f" />
+<img width="1378" height="375" alt="image" src="https://github.com/user-attachments/assets/698d21fd-29e8-40da-83e3-a2f6b70c9852" />
+
 
 ## 安装（内置 FFmpeg）
 
