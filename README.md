@@ -105,7 +105,7 @@ python -m pytest -q
 
 部分测试依赖本机可用的 FFmpeg 及所需编码器；若检测不到环境，相关用例会自动跳过。
 
-## 打包成 exe（单目录，内置 FFmpeg）
+## 打包成 exe（单文件 onefile，内置 FFmpeg）
 
 使用自带的 `build.ps1`（PowerShell）：
 
@@ -116,9 +116,9 @@ python -m pytest -q
 
 说明：
 
-- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单目录**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck\`。
-- exe 会带上 `assets\app.ico`、`assets\app.png`（从 `assets/` 目录打入包），以及 `bin\`（FFmpeg/ffprobe）。
-- 运行 `dist\OsuAudioCheck\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
+- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单文件**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck.exe`。
+- exe 会带上 `assets\app.ico`（作为窗口图标），且 `bin\` 与 `assets\` 也会复制到 `dist\`（exe 同目录），供程序定位 FFmpeg 与加载资源。
+- 运行 `dist\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
 - `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
 
 ## 说明与限制

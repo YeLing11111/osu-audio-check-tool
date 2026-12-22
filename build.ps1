@@ -31,20 +31,20 @@ foreach ($tool in @("ffmpeg", "ffprobe")) {
 # 4) 打包（单目录 onedir）
 Push-Location $root
 try {
-    & $Python -m PyInstaller --noconfirm --clean --windowed --name OsuAudioCheck --icon assets\app.ico app.py
+    & $Python -m PyInstaller --noconfirm --clean --windowed --onefile --name OsuAudioCheck --icon assets\app.ico app.py
 } finally {
     Pop-Location
 }
 
 # 5) 把 assets 与 bin 复制到输出目录（exe 同目录的 assets/ 和 bin/，
 #    供 _set_window_icon() 与 find_tool() 使用）
-$outDir = Join-Path $root "dist\OsuAudioCheck"
+$outDir = Join-Path $root "dist"
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 Copy-Item -Path (Join-Path $root "assets") -Destination $outDir -Recurse -Force
 Copy-Item -Path (Join-Path $root "bin") -Destination $outDir -Recurse -Force
 
 Write-Host ""
 Write-Host "打包完成。输出目录：dist\OsuAudioCheck"
-Write-Host "exe：dist\OsuAudioCheck\OsuAudioCheck.exe"
-Write-Host "内置 FFmpeg/ffprobe：dist\OsuAudioCheck\bin\ffmpeg.exe、dist\OsuAudioCheck\bin\ffprobe.exe"
-Write-Host "资源文件：dist\OsuAudioCheck\assets（app.ico、app.png）"
+Write-Host "exe：dist\OsuAudioCheck.exe"
+Write-Host "内置 FFmpeg/ffprobe：dist\bin\ffmpeg.exe、dist\bin\ffprobe.exe"
+Write-Host "资源文件：dist\assets（app.ico、app.png）"
