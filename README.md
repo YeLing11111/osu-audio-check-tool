@@ -14,6 +14,40 @@
 - **外观与体验**：浅色 / 深色主题一键切换（初始跟随系统）、高分屏 DPI 适配、后台线程处理保持界面响应、自定义应用图标。
 - **跨会话记忆**：音频文件列表与界面语言选择会自动保存，重新打开后恢复。
 
+
+## 安装（内置 FFmpeg）
+
+运行 `build.ps1`（PowerShell）：
+
+```powershell
+# 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
+.\build.ps1 -FfmpegDir "E:\path\to\ffmpeg\bin"
+```
+
+说明：
+
+- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单文件**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck.exe`。
+- exe 会带上 `assets\app.ico`（作为窗口图标），且 `bin\` 与 `assets\` 也会复制到 `dist\`（exe 同目录），供程序定位 FFmpeg 与加载资源。
+- 运行 `dist\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
+- `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
+
+## 使用打包后的 exe
+
+构建完成后，在 `dist\` 里运行exe即可：
+
+```text
+OsuAudioCheck.exe
+bin\ffmpeg.exe
+bin\ffprobe.exe
+assets\app.ico
+assets\app.png
+```
+
+- 无需安装 Python 或任何 pip 包。
+- 程序会从 exe 同目录的 `bin\` 定位 FFmpeg/ffprobe；`assets\` 用于设置窗口图标（`_set_window_icon()`）。
+- 音频文件列表与界面语言仍按原规则持久化（见“数据与配置位置”一节）：Windows 下存于 `%APPDATA%\AudioCheckTool\files.json` 与 `settings.json`。
+
+
 ## 环境要求
 
 - Python 3.11 及以上（Windows 建议使用 python.org 安装包，自带 Tkinter）
@@ -105,37 +139,6 @@ python -m pytest -q
 
 部分测试依赖本机可用的 FFmpeg 及所需编码器；若检测不到环境，相关用例会自动跳过。
 
-## 安装（内置 FFmpeg）
-
-运行 `build.ps1`（PowerShell）：
-
-```powershell
-# 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
-.\build.ps1 -FfmpegDir "E:\path\to\ffmpeg\bin"
-```
-
-说明：
-
-- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单文件**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck.exe`。
-- exe 会带上 `assets\app.ico`（作为窗口图标），且 `bin\` 与 `assets\` 也会复制到 `dist\`（exe 同目录），供程序定位 FFmpeg 与加载资源。
-- 运行 `dist\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
-- `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
-
-## 使用打包后的 exe
-
-构建完成后，在 `dist\` 里运行exe即可：
-
-```text
-OsuAudioCheck.exe
-bin\ffmpeg.exe
-bin\ffprobe.exe
-assets\app.ico
-assets\app.png
-```
-
-- 无需安装 Python 或任何 pip 包。
-- 程序会从 exe 同目录的 `bin\` 定位 FFmpeg/ffprobe；`assets\` 用于设置窗口图标（`_set_window_icon()`）。
-- 音频文件列表与界面语言仍按原规则持久化（见“数据与配置位置”一节）：Windows 下存于 `%APPDATA%\AudioCheckTool\files.json` 与 `settings.json`。
 
 ## 说明与限制
 
