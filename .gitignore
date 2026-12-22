@@ -10,6 +10,12 @@ venv/
 # IDE
 .idea/
 
+# PyInstaller 产物
+build/
+dist/
+bin/
+*.spec
+
 # OS
 .DS_Store
 Thumbs.db

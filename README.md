@@ -105,11 +105,28 @@ python -m pytest -q
 
 部分测试依赖本机可用的 FFmpeg 及所需编码器；若检测不到环境，相关用例会自动跳过。
 
+## 打包成 exe（单目录，内置 FFmpeg）
+
+使用自带的 `build.ps1`（PowerShell）：
+
+```powershell
+# 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
+.\build.ps1 -FfmpegDir "E:\path\to\ffmpeg\bin"
+```
+
+说明：
+
+- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单目录**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck\`。
+- exe 会带上 `assets\app.ico`、`assets\app.png`（从 `assets/` 目录打入包），以及 `bin\`（FFmpeg/ffprobe）。
+- 运行 `dist\OsuAudioCheck\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
+- `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
+
 ## 说明与限制
 
 - 本工具只做离线本地处理，不提供在线下载、播放器、标签编辑、封面嵌入、任务暂停/取消/断点续转等功能。
 - 升频结论只是基于频谱证据的提示，真实高解析录音也可能因录制设备限制而缺少高频。
 - 来源记录是本工具的辅助凭证，并非防篡改审计。
-- 转换会保留文本元数据并丢弃封面；若日后用 PyInstaller 打包，请带上 `assets/` 目录并以 `--icon assets/app.ico` 指定 exe 图标。
+- 转换会保留文本元数据并丢弃封面。
+- Windows exe 打包见“打包成 exe（单目录，内置 FFmpeg）”一节。
 
 更完整的需求、判定语义与界面规格见 [`tech_spec.md`](tech_spec.md)。
