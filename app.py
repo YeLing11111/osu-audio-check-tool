@@ -1,0 +1,1506 @@
+"""app.py — Tkinter 界面。
+
+单一文件列表 + 三个结果板块（升频检查 / 规则检查 / 转换）。
+文件只需在一个地方添加/清空；选中后点“检查选中”才会运行升频与规则检查；
+转换板块展示同一份选中列表，用同一批文件进行转换。
+
+界面层基于内置 clam 主题自绘配色，支持浅色 / 深色一键切换；不引入第三方 UI 依赖。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+
+import analyzer
+import compliance
+import converter
+import i18n
+
+AUDIO_EXTS = {
+    ".mp3", ".ogg", ".oga", ".flac", ".wav", ".m4a", ".aac",
+    ".opus", ".wma", ".aiff", ".aif", ".alac", ".ape", ".wv", ".tta", ".mka",
+}
+
+# 状态枚举 -> 文案键
+STATUS_KEY = {
+    compliance.RuleStatus.PASS: "status_pass",
+    compliance.RuleStatus.FAIL: "status_fail",
+    compliance.RuleStatus.UNKNOWN: "status_unknown",
+}
+OVERALL_KEY = {
+    compliance.OverallStatus.COMPLIANT: "overall_compliant",
+    compliance.OverallStatus.NON_COMPLIANT: "overall_noncompliant",
+    compliance.OverallStatus.NEEDS_REVIEW: "overall_review",
+}
+VERDICT_KEY = {
+    analyzer.UpsampleVerdict.STANDARD_RATE: "verdict_standard",
+    analyzer.UpsampleVerdict.SUSPECTED_44_OR_LOWER: "verdict_suspect44",
+    analyzer.UpsampleVerdict.SUSPECTED_48: "verdict_suspect48",
+    analyzer.UpsampleVerdict.NO_EVIDENCE: "verdict_no_evidence",
+    analyzer.UpsampleVerdict.UNCERTAIN: "verdict_uncertain",
+}
+OVERALL_TAG = {
+    compliance.OverallStatus.COMPLIANT: "ov_compliant",
+    compliance.OverallStatus.NON_COMPLIANT: "ov_noncompliant",
+    compliance.OverallStatus.NEEDS_REVIEW: "ov_review",
+}
+
+# --------------------------------------------------------------------------- 主题
+THEMES = {
+    "light": {
+        "bg": "#F3F5F9",
+        "surface": "#FFFFFF",
+        "surface_alt": "#F7F9FC",
+        "border": "#E2E8F0",
+        "text": "#1E293B",
+        "muted": "#64748B",
+        "accent": "#2563EB",
+        "accent_hover": "#1D4ED8",
+        "accent_fg": "#FFFFFF",
+        "selection": "#DBEAFE",
+        "success": "#16A34A",
+        "warning": "#D97706",
+        "danger": "#DC2626",
+        "success_bg": "#E7F6EC",
+        "warning_bg": "#FDF1E0",
+        "danger_bg": "#FCE9E9",
+        "chart_bg": "#FFFFFF",
+        "chart_grid": "#EDF1F7",
+        "chart_curve": "#2563EB",
+        "chart_fill": "#DBEAFE",
+        "ref_line": "#DC2626",
+        "cutoff_line": "#16A34A",
+        "input_bg": "#FFFFFF",
+        "disabled": "#9CA3AF",
+    },
+    "dark": {
+        "bg": "#16181D",
+        "surface": "#1E2128",
+        "surface_alt": "#242832",
+        "border": "#303645",
+        "text": "#E6E9EF",
+        "muted": "#8B93A3",
+        "accent": "#4C8DFF",
+        "accent_hover": "#6AA1FF",
+        "accent_fg": "#FFFFFF",
+        "selection": "#2A3F63",
+        "success": "#3FB950",
+        "warning": "#D29922",
+        "danger": "#F85149",
+        "success_bg": "#12351F",
+        "warning_bg": "#3A2A0F",
+        "danger_bg": "#3A1618",
+        "chart_bg": "#191C23",
+        "chart_grid": "#2A2F3A",
+        "chart_curve": "#4C8DFF",
+        "chart_fill": "#1F3A66",
+        "ref_line": "#F85149",
+        "cutoff_line": "#3FB950",
+        "input_bg": "#262B36",
+        "disabled": "#5B6372",
+    },
+}
+
+
+def _system_prefers_dark() -> bool:
+    """Windows 下跟随系统应用深色模式；失败或非 Windows 默认浅色。"""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        )
+        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        return value == 0
+    except Exception:
+        return False
+
+
+def _enable_dpi_awareness():
+    """高分屏下让 Tk 文本保持清晰；必须在创建 Tk 根窗口之前调用。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- 工具
+def fmt_sr(sr: int) -> str:
+    k = sr / 1000.0
+    if abs(k - round(k)) < 1e-9:
+        return f"{int(round(k))} kHz"
+    return f"{k:.1f} kHz"
+
+
+def declared_spec(info: analyzer.MediaInfo) -> str:
+    sr = fmt_sr(info.sample_rate)
+    if info.lossless:
+        s = f"{info.codec.upper()} {sr}"
+        if info.bit_depth:
+            s += f" / {info.bit_depth}bit"
+        return s
+    return f"{info.codec.upper()} {sr} / {info.avg_bitrate_kbps:.0f} kbps"
+
+
+def scan_folder(folder: Path) -> list[Path]:
+    out: list[Path] = []
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            p = Path(root) / name
+            if p.suffix.lower() in AUDIO_EXTS:
+                out.append(p)
+    return sorted(out)
+
+
+def add_files_dialog(parent, title: str, filetypes) -> list[Path]:
+    sel = filedialog.askopenfilenames(parent=parent, title=title, filetypes=filetypes)
+    return [Path(s) for s in sel]
+
+
+def add_folder_dialog(parent, title: str) -> list[Path]:
+    folder = filedialog.askdirectory(parent=parent, title=title)
+    if not folder:
+        return []
+    return scan_folder(Path(folder))
+
+
+def _open_path(p: Path, error_title: str = "打开失败"):
+    try:
+        if os.name == "nt":
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+    except OSError as exc:
+        messagebox.showerror(error_title, str(exc))
+
+
+def _safe_resolve(p: Path) -> str:
+    try:
+        return str(p.resolve())
+    except OSError:
+        return str(p)
+
+
+def _config_dir() -> Path:
+    """配置目录：Windows 用 %APPDATA%，其余用 ~/.audio_check_tool。"""
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / "AudioCheckTool"
+    return Path.home() / ".audio_check_tool"
+
+
+def _config_file() -> Path:
+    """文件列表持久化位置。"""
+    return _config_dir() / "files.json"
+
+
+def _settings_file() -> Path:
+    """界面设置持久化位置（保存语言选择）。"""
+    return _config_dir() / "settings.json"
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json_atomic(path: Path, data) -> None:
+    """先写临时文件再替换，避免写入中断损坏配置。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_saved_files() -> list[Path]:
+    """读取上次退出前保存的文件列表，跳过已丢失或非音频文件。"""
+    data = _read_json(_config_file(), [])
+    if not isinstance(data, list):
+        return []
+    out: list[Path] = []
+    for s in data:
+        if not isinstance(s, str):
+            continue
+        p = Path(s)
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+            out.append(p)
+    return out
+
+
+def save_files(paths: list[Path]) -> None:
+    """把当前文件列表写入配置；先写临时文件再替换，避免损坏。"""
+    _write_json_atomic(_config_file(), [str(p) for p in paths])
+
+
+def load_saved_language() -> str:
+    """读取上次选择的界面语言；缺失或无效时回退到默认语言。"""
+    data = _read_json(_settings_file(), {})
+    lang = data.get("lang") if isinstance(data, dict) else None
+    return lang if lang in i18n.LANGS else i18n.DEFAULT_LANG
+
+
+def save_language(lang: str) -> None:
+    """保存语言选择；合并已有设置，写入失败时不影响界面继续切换。"""
+    if lang not in i18n.LANGS:
+        return
+    try:
+        data = _read_json(_settings_file(), {})
+        if not isinstance(data, dict):
+            data = {}
+        data["lang"] = lang
+        _write_json_atomic(_settings_file(), data)
+    except OSError:
+        pass
+
+
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.queue: "queue.Queue[tuple]" = queue.Queue()
+        self.lang = load_saved_language()
+        self._env_error = ""
+        self.env_warning = ""
+        self.checking = False
+        self.converting = False
+        self._last_spectrum = None
+
+        root.title("OsuAudioCheckTool")
+        root.geometry("1200x780")
+        root.minsize(1330, 900)
+        self._set_window_icon()
+
+        self.family = self._pick_font_family()
+        self.font_base = (self.family, 10)
+        self.font_bold = (self.family, 10, "bold")
+        self.font_title = (self.family, 15, "bold")
+        self.font_section = (self.family, 11, "bold")
+        self.font_small = (self.family, 8)
+        self.font_mono = ("Consolas", 9)
+
+        self.theme_name = "dark" if _system_prefers_dark() else "light"
+        self.p = THEMES[self.theme_name]
+        self.style = ttk.Style(root)
+        try:
+            self.style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        self.ffmpeg_ok, self.missing_encoders = self._check_env()
+        self.env_warning = self._env_warning_text()
+
+        self.files: dict[str, Path] = {}       # iid -> Path
+        self.cache: dict[str, dict] = {}       # iid -> {info, spec, report, error, ...}
+        # 语言无关的行状态：切换语言时据此重新渲染表格文字
+        self.file_status: dict[str, str] = {}  # iid -> unchecked / checked / failed
+        self.ups_state: dict[str, str] = {}    # iid -> pending / done / error
+        self.comp_state: dict[str, str] = {}   # iid -> pending / done / error
+        self.conv_rows: dict[str, dict] = {}   # iid -> {state, message}
+        self._status_state: tuple[str, dict] = ("status_ready", {})
+
+        self._build_header()
+        self._build_toolbar()
+        self._build_file_list()
+        self._build_statusbar()
+        self._build_notebook()
+
+        self._apply_theme()
+        self._add_files(load_saved_files())
+
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(80, self._poll)
+
+    # ------------------------------------------------------------------ 窗口图标
+    def _set_window_icon(self):
+        """设置窗口左上角与任务栏图标；资源缺失或加载失败时保留 Tk 默认图标。"""
+        assets = Path(__file__).resolve().parent / "assets"
+        ico = assets / "app.ico"
+        png = assets / "app.png"
+        try:
+            if os.name == "nt" and ico.is_file():
+                # Windows 用多尺寸 ICO，标题栏 / 任务栏 / Alt+Tab 都清晰
+                self.root.iconbitmap(str(ico))
+            elif png.is_file():
+                # 非 Windows 用 PNG；保存引用，避免 PhotoImage 被垃圾回收后图标消失
+                self._icon_img = tk.PhotoImage(file=str(png))
+                self.root.iconphoto(True, self._icon_img)
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ 多语言
+    def t(self, key: str, **kwargs) -> str:
+        return i18n.translate(self.lang, key, **kwargs)
+
+    def _on_language_change(self, _event=None):
+        label = self.lang_var.get()
+        code = next((c for c in i18n.LANGS if i18n.LANG_LABELS[c] == label), None)
+        if not code or code == self.lang:
+            return
+        old_auto = self.t("auto_word")
+        self.lang = code
+        save_language(code)
+        self.env_warning = self._env_warning_text()
+        self._retranslate(old_auto)
+
+    def _retranslate(self, old_auto: str):
+        """语言切换后刷新所有静态文案、表格行、详情区与图表标注。"""
+        new_auto = self.t("auto_word")
+        self.lang_var.set(i18n.LANG_LABELS[self.lang])
+        self.subtitle_lbl.configure(text=self.t("subtitle"))
+        self.lang_title_lbl.configure(text=self.t("language_label"))
+        self.add_btn.configure(text=self.t("btn_add"))
+        self.add_folder_btn.configure(text=self.t("btn_add_folder"))
+        self.refresh_btn.configure(text=self.t("btn_refresh"))
+        self.remove_btn.configure(text=self.t("btn_remove"))
+        self.clear_btn.configure(text=self.t("btn_clear"))
+        self.check_btn.configure(text=self.t("btn_check"))
+        self.files_title_lbl.configure(text=self.t("files_title"))
+        self._set_columns(self.files_tree, ("col_filename", "col_path", "col_status"))
+        self.notebook.tab(self.ups_tab, text=self.t("tab_upsample"))
+        self.notebook.tab(self.comp_tab, text=self.t("tab_compliance"))
+        self.notebook.tab(self.conv_tab, text=self.t("tab_convert"))
+        self._set_columns(self.ups_tree, ("col_file", "col_audio_info", "col_bandwidth", "col_verdict"))
+        self._set_columns(self.comp_tree, ("col_file", "col_format", "col_avg_bitrate",
+                                           "col_sample_rate", "col_upcheck", "col_overall"))
+        self._set_columns(self.conv_tree, ("col_file", "col_source_spec", "col_source_hints",
+                                           "col_result", "col_output"))
+        self.spec_lbl.configure(text=self.t("spectrum_title"))
+        self.out_settings_card.configure(text=self.t("settings_title"))
+        self.out_label.configure(text=self.t("out_label"))
+        self.out_hint_lbl.configure(text=self.t("out_hint"))
+        self.browse_btn.configure(text=self.t("browse_btn"))
+        self.open_btn.configure(text=self.t("open_btn"))
+        self.fmt_label.configure(text=self.t("fmt_label"))
+        self.sr_label.configure(text=self.t("sr_label"))
+        self.br_label.configure(text=self.t("br_label"))
+        self.auto_hint_lbl.configure(text=self.t("auto_hint"))
+        self.start_btn.configure(text=self.t("start_btn"))
+
+        # 下拉框里的“自动”随语言切换；已选的具体数值保持不变
+        sr_choices = [new_auto, "48 kHz", "44.1 kHz", "32 kHz", "24 kHz",
+                      "22.05 kHz", "16 kHz", "12 kHz", "11.025 kHz", "8 kHz"]
+        self.sr_combo.configure(values=sr_choices)
+        if self.sr_var.get() == old_auto:
+            self.sr_var.set(new_auto)
+        self.br_combo.configure(values=self._bitrate_options(self.fmt_var.get()))
+        if self.br_var.get() == old_auto:
+            self.br_var.set(new_auto)
+
+        for iid in self.files_tree.get_children():
+            self._render_file_row(iid)
+        for iid in self.ups_tree.get_children():
+            self._render_ups_row(iid)
+        for iid in self.comp_tree.get_children():
+            self._render_comp_row(iid)
+        for iid in self.conv_tree.get_children():
+            self._render_conv_row(iid)
+
+        self._refresh_counts()
+        self._refresh_status_text()
+        self._update_env_indicator()
+        self._refresh_theme_button()
+        self.on_ups_select()
+        self.on_comp_select()
+        self.on_conv_select()
+
+    def _set_columns(self, tree: ttk.Treeview, keys) -> None:
+        for col, key in zip(tree["columns"], keys):
+            tree.heading(col, text=self.t(key))
+
+    # ------------------------------------------------------------------ 主题
+    def _pick_font_family(self) -> str:
+        avail = set(tkfont.families(self.root))
+        for name in ("Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Noto Sans CJK SC"):
+            if name in avail:
+                return name
+        return tkfont.nametofont("TkDefaultFont").actual("family")
+
+    def _apply_theme(self):
+        p = self.p
+        s = self.style
+        bg, surface, alt = p["bg"], p["surface"], p["surface_alt"]
+        text, muted, border = p["text"], p["muted"], p["border"]
+
+        self.root.configure(bg=bg)
+        self.root.option_add("*TCombobox*Listbox.background", surface)
+        self.root.option_add("*TCombobox*Listbox.foreground", text)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", p["selection"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", text)
+        self.root.option_add("*TCombobox*Listbox.font", self.font_base)
+
+        s.configure(".", background=bg, foreground=text, font=self.font_base)
+        s.configure("TFrame", background=bg)
+        s.configure("Card.TFrame", background=surface, bordercolor=border,
+                    lightcolor=border, darkcolor=border)
+        s.configure("TLabel", background=bg, foreground=text)
+        s.configure("Card.TLabel", background=surface, foreground=text)
+        s.configure("Sub.TLabel", background=bg, foreground=muted)
+        s.configure("CardSub.TLabel", background=surface, foreground=muted)
+        s.configure("Title.TLabel", background=bg, foreground=text, font=self.font_title)
+        s.configure("Section.TLabel", background=surface, foreground=text, font=self.font_section)
+
+        s.configure("TButton", padding=(12, 6), relief="solid", borderwidth=1,
+                    background=surface, foreground=text, bordercolor=border,
+                    font=self.font_base)
+        s.map("TButton",
+              background=[("active", alt), ("pressed", alt), ("disabled", surface)],
+              foreground=[("disabled", p["disabled"])],
+              bordercolor=[("active", p["accent"]), ("disabled", border)])
+        s.configure("Accent.TButton", padding=(14, 7), relief="flat", borderwidth=0,
+                    background=p["accent"], foreground=p["accent_fg"], font=self.font_bold)
+        s.map("Accent.TButton",
+              background=[("active", p["accent_hover"]), ("pressed", p["accent_hover"]),
+                          ("disabled", border)],
+              foreground=[("disabled", muted)])
+        s.configure("Subtle.TButton", padding=(10, 6), relief="flat", borderwidth=0,
+                    background=bg, foreground=muted, font=self.font_base)
+        s.map("Subtle.TButton",
+              background=[("active", alt), ("pressed", alt)],
+              foreground=[("active", text), ("disabled", p["disabled"])])
+
+        s.configure("TNotebook", background=bg, borderwidth=0, tabmargins=(12, 0, 0, 0))
+        s.configure("TNotebook.Tab", padding=(18, 9), font=self.font_base,
+                    background=bg, foreground=muted, borderwidth=0)
+        s.map("TNotebook.Tab",
+              background=[("selected", surface), ("active", alt)],
+              foreground=[("selected", p["accent"]), ("active", text)])
+
+        s.configure("Treeview", background=surface, fieldbackground=surface,
+                    foreground=text, rowheight=32, borderwidth=0, font=self.font_base)
+        s.map("Treeview",
+              background=[("selected", p["selection"])],
+              foreground=[("selected", text)])
+        s.configure("Treeview.Heading", background=surface, foreground=muted,
+                    font=self.font_section, relief="flat", borderwidth=0, padding=(8, 8))
+        s.map("Treeview.Heading", background=[("active", alt)])
+
+        s.configure("TEntry", fieldbackground=p["input_bg"], foreground=text,
+                    insertcolor=text, bordercolor=border, padding=5, relief="flat")
+        s.map("TEntry", bordercolor=[("focus", p["accent"])])
+        s.configure("TCombobox", fieldbackground=p["input_bg"], background=surface,
+                    foreground=text, arrowcolor=muted, bordercolor=border, padding=5,
+                    relief="flat")
+        s.map("TCombobox",
+              fieldbackground=[("readonly", p["input_bg"])],
+              foreground=[("readonly", text)],
+              selectbackground=[("readonly", p["input_bg"])],
+              selectforeground=[("readonly", text)])
+
+        s.configure("TRadiobutton", background=bg, foreground=text, font=self.font_base)
+        s.map("TRadiobutton",
+              background=[("active", bg)],
+              indicatorcolor=[("selected", p["accent"])])
+        s.configure("Card.TRadiobutton", background=surface, foreground=text, font=self.font_base)
+        s.map("Card.TRadiobutton",
+              background=[("active", surface)],
+              indicatorcolor=[("selected", p["accent"])])
+
+        s.configure("TSeparator", background=border)
+        s.configure("Vertical.TScrollbar", background=border, troughcolor=bg,
+                    bordercolor=bg, arrowcolor=muted, relief="flat", width=10)
+        s.map("Vertical.TScrollbar", background=[("active", muted)])
+        s.configure("Horizontal.TScrollbar", background=border, troughcolor=bg,
+                    bordercolor=bg, arrowcolor=muted, relief="flat", width=10)
+
+        s.configure("Card.TLabelframe", background=surface, bordercolor=border,
+                    relief="solid", borderwidth=1, labelmargins=(12, 2))
+        s.configure("Card.TLabelframe.Label", background=surface, foreground=muted,
+                    font=self.font_section)
+
+        self._configure_tree_tags()
+        for w in (self.ups_detail, self.comp_detail, self.conv_detail):
+            self._style_text(w)
+        self.ups_canvas.configure(bg=p["chart_bg"],
+                                  highlightbackground=border, highlightthickness=1)
+
+        self._update_env_indicator()
+        self._refresh_theme_button()
+        self._refresh_counts()
+
+    def _configure_tree_tags(self):
+        p = self.p
+        specs = {
+            "odd": p["surface_alt"],
+            "even": p["surface"],
+            "st_checked": p["success_bg"],
+            "st_failed": p["danger_bg"],
+            "ov_compliant": p["success_bg"],
+            "ov_noncompliant": p["danger_bg"],
+            "ov_review": p["warning_bg"],
+            "cv_ok": p["success_bg"],
+            "cv_fail": p["danger_bg"],
+            "cv_skip": p["warning_bg"],
+        }
+        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree):
+            for name, bg in specs.items():
+                tree.tag_configure(name, background=bg)
+
+    def _style_text(self, w: tk.Text):
+        p = self.p
+        w.configure(bg=p["surface"], fg=p["text"], insertbackground=p["text"],
+                    selectbackground=p["selection"], selectforeground=p["text"],
+                    relief="flat", borderwidth=0, highlightthickness=0,
+                    padx=10, pady=8, font=self.font_base, wrap="word")
+        w.tag_configure("muted", foreground=p["muted"])
+        w.tag_configure("pass", foreground=p["success"])
+        w.tag_configure("unknown", foreground=p["warning"])
+        w.tag_configure("fail", foreground=p["danger"])
+        w.tag_configure("bold", font=self.font_bold)
+
+    def toggle_theme(self):
+        self.theme_name = "dark" if self.theme_name == "light" else "light"
+        self.p = THEMES[self.theme_name]
+        self._apply_theme()
+        if self._last_spectrum:
+            info, spec = self._last_spectrum
+            self.ups_canvas.delete("all")
+            self._draw_spectrum(info, spec)
+
+    def _update_env_indicator(self):
+        if self.ffmpeg_ok:
+            self.env_lbl.configure(text=self.t("env_ffmpeg_ok"), foreground=self.p["success"])
+        else:
+            self.env_lbl.configure(text=self.t("env_ffmpeg_bad"), foreground=self.p["danger"])
+
+    def _refresh_theme_button(self):
+        self.theme_btn.configure(text=self.t("theme_dark" if self.theme_name == "light" else "theme_light"))
+
+    def _refresh_counts(self):
+        n = len(self.files_tree.get_children())
+        m = len(self.files_tree.selection())
+        self.file_count_var.set(self.t("count_files", n=n, m=m))
+
+    # ------------------------------------------------------------------ 环境
+    def _check_env(self) -> tuple[bool, list[str]]:
+        self._env_error = ""
+        try:
+            analyzer.find_tool("ffmpeg")
+            analyzer.find_tool("ffprobe")
+        except analyzer.AudioError as exc:
+            self._env_error = str(exc)
+            return False, []
+        ok, missing = analyzer.check_encoders()
+        if not ok:
+            return False, missing
+        return True, []
+
+    def _env_warning_text(self) -> str:
+        if self._env_error:
+            return self._env_error
+        if self.missing_encoders:
+            return self.t("env_missing_encoders", names=self.t("list_sep").join(self.missing_encoders))
+        return ""
+
+    # ------------------------------------------------------------------ 顶部标题栏
+    def _build_header(self):
+        hdr = ttk.Frame(self.root, style="TFrame", padding=(16, 12, 16, 4))
+        hdr.pack(fill="x")
+        left = ttk.Frame(hdr, style="TFrame")
+        left.pack(side="left", fill="x", expand=True)
+        ttk.Label(left, text="OsuAudioCheck", style="Title.TLabel").pack(anchor="w")
+        self.subtitle_lbl = ttk.Label(left, text=self.t("subtitle"), style="Sub.TLabel")
+        self.subtitle_lbl.pack(anchor="w", pady=(3, 0))
+
+        # 右上角（略向左留白）的语言切换
+        lang_box = ttk.Frame(hdr, style="TFrame")
+        lang_box.pack(side="right", anchor="ne", padx=(0, 28), pady=(8, 0))
+        self.lang_title_lbl = ttk.Label(lang_box, text=self.t("language_label"), style="Sub.TLabel")
+        self.lang_title_lbl.pack(side="left", padx=(0, 6))
+        self.lang_var = tk.StringVar(value=i18n.LANG_LABELS[self.lang])
+        self.lang_combo = ttk.Combobox(
+            lang_box, textvariable=self.lang_var, state="readonly", width=12,
+            values=[i18n.LANG_LABELS[c] for c in i18n.LANGS],
+        )
+        self.lang_combo.pack(side="left")
+        self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_change)
+
+    # ------------------------------------------------------------------ 顶部工具栏
+    def _build_toolbar(self):
+        card = ttk.Frame(self.root, style="Card.TFrame", relief="solid", borderwidth=1)
+        card.pack(fill="x", padx=12, pady=(4, 8))
+        bar = ttk.Frame(card, style="Card.TFrame", padding=(10, 8))
+        bar.pack(fill="x")
+        self.add_btn = ttk.Button(bar, text=self.t("btn_add"), style="TButton", command=self.add_files)
+        self.add_btn.pack(side="left")
+        self.add_folder_btn = ttk.Button(bar, text=self.t("btn_add_folder"), style="TButton", command=self.add_folder)
+        self.add_folder_btn.pack(side="left", padx=(8, 0))
+        self.refresh_btn = ttk.Button(bar, text=self.t("btn_refresh"), style="TButton", command=self.refresh_list)
+        self.refresh_btn.pack(side="left", padx=(8, 0))
+        self.remove_btn = ttk.Button(bar, text=self.t("btn_remove"), style="TButton", command=self.remove_selected)
+        self.remove_btn.pack(side="left", padx=(8, 0))
+        self.clear_btn = ttk.Button(bar, text=self.t("btn_clear"), style="Subtle.TButton", command=self.clear_all)
+        self.clear_btn.pack(side="left", padx=(8, 0))
+        self.check_btn = ttk.Button(bar, text=self.t("btn_check"), style="Accent.TButton", command=self.on_check)
+        self.check_btn.pack(side="left", padx=(18, 0))
+
+    # ------------------------------------------------------------------ 文件列表
+    def _build_file_list(self):
+        card = ttk.Frame(self.root, style="Card.TFrame", relief="solid", borderwidth=1)
+        card.pack(fill="x", padx=12, pady=(0, 8))
+
+        head = ttk.Frame(card, style="Card.TFrame", padding=(10, 8, 10, 4))
+        head.pack(fill="x")
+        self.files_title_lbl = ttk.Label(head, text=self.t("files_title"), style="Section.TLabel")
+        self.files_title_lbl.pack(side="left")
+        self.file_count_var = tk.StringVar(value=self.t("count_files", n=0, m=0))
+        ttk.Label(head, textvariable=self.file_count_var, style="CardSub.TLabel").pack(side="right")
+
+        body = ttk.Frame(card, style="Card.TFrame", padding=(10, 0, 10, 8))
+        body.pack(fill="x")
+        cols = ("col_filename", "col_path", "col_status")
+        self.files_tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="extended", height=8)
+        for c, w in zip(cols, (240, 520, 120)):
+            self.files_tree.heading(c, text=self.t(c))
+            self.files_tree.column(c, width=w, anchor="center")
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.files_tree.yview)
+        self.files_tree.configure(yscrollcommand=vsb.set)
+        self.files_tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.files_tree.bind("<<TreeviewSelect>>", self.on_file_select)
+
+    # ------------------------------------------------------------------ 状态栏
+    def _build_statusbar(self):
+        self.status_sep = ttk.Separator(self.root, orient="horizontal")
+        self.status_sep.pack(fill="x", side="bottom")
+        bar = ttk.Frame(self.root, padding=(14, 5))
+        bar.pack(fill="x", side="bottom")
+        self.status_var = tk.StringVar(value=self.t("status_ready"))
+        ttk.Label(bar, textvariable=self.status_var, style="Sub.TLabel", anchor="w").pack(side="left")
+        self.theme_btn = ttk.Button(bar, style="Subtle.TButton", command=self.toggle_theme)
+        self.theme_btn.pack(side="right")
+        self.env_lbl = ttk.Label(bar, style="Sub.TLabel")
+        self.env_lbl.pack(side="right", padx=(0, 10))
+
+    # ------------------------------------------------------------------ 三个板块
+    def _build_notebook(self):
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 2))
+
+        self._build_upsample_tab()
+        self._build_compliance_tab()
+        self._build_convert_tab()
+
+    def _build_upsample_tab(self):
+        frame = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
+        self.ups_tab = frame
+        self.notebook.add(frame, text=self.t("tab_upsample"))
+
+        cols = ("col_file", "col_audio_info", "col_bandwidth", "col_verdict")
+        self.ups_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        for c, w in zip(cols, (260, 220, 100, 260)):
+            self.ups_tree.heading(c, text=self.t(c))
+            self.ups_tree.column(c, width=w, anchor="center")
+        usb = ttk.Scrollbar(frame, orient="vertical", command=self.ups_tree.yview)
+        self.ups_tree.configure(yscrollcommand=usb.set)
+        self.ups_tree.pack(side="left", fill="both", expand=True)
+        usb.pack(side="right", fill="y")
+        self.ups_tree.bind("<<TreeviewSelect>>", self.on_ups_select)
+
+        self.ups_detail = tk.Text(frame, height=3, wrap="word", state="disabled")
+        self.ups_detail.pack(fill="x", pady=(8, 4))
+        self.spec_lbl = ttk.Label(frame, text=self.t("spectrum_title"), style="Section.TLabel")
+        self.spec_lbl.pack(anchor="w", pady=(6, 2))
+        self.ups_canvas = tk.Canvas(frame, height=190)
+        self.ups_canvas.pack(fill="x", pady=(0, 4))
+
+    def _build_compliance_tab(self):
+        frame = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
+        self.comp_tab = frame
+        self.notebook.add(frame, text=self.t("tab_compliance"))
+
+        cols = ("col_file", "col_format", "col_avg_bitrate", "col_sample_rate", "col_upcheck", "col_overall")
+        self.comp_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        for c, w in zip(cols, (240, 150, 150, 130, 130, 90)):
+            self.comp_tree.heading(c, text=self.t(c))
+            self.comp_tree.column(c, width=w, anchor="center")
+        csb = ttk.Scrollbar(frame, orient="vertical", command=self.comp_tree.yview)
+        self.comp_tree.configure(yscrollcommand=csb.set)
+        self.comp_tree.pack(side="left", fill="both", expand=True)
+        csb.pack(side="right", fill="y")
+        self.comp_tree.bind("<<TreeviewSelect>>", self.on_comp_select)
+
+        self.comp_detail = tk.Text(frame, height=7, wrap="word", state="disabled")
+        self.comp_detail.pack(fill="x", pady=(8, 2))
+
+    def _build_convert_tab(self):
+        frame = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
+        self.conv_tab = frame
+        self.notebook.add(frame, text=self.t("tab_convert"))
+
+        self.out_settings_card = ttk.LabelFrame(frame, text=self.t("settings_title"),
+                                                style="Card.TLabelframe", padding=(10, 6))
+        card = self.out_settings_card
+        card.pack(fill="x", pady=(0, 8))
+
+        out = ttk.Frame(card, style="Card.TFrame")
+        out.pack(fill="x", pady=(2, 4))
+        self.out_label = ttk.Label(out, text=self.t("out_label"), style="Card.TLabel")
+        self.out_label.pack(side="left")
+        self.out_var = tk.StringVar(value="")
+        self.out_entry = ttk.Entry(out, textvariable=self.out_var, width=52)
+        self.out_entry.pack(side="left", padx=(0, 4))
+        self.browse_btn = ttk.Button(out, text=self.t("browse_btn"), style="TButton", command=self.browse)
+        self.browse_btn.pack(side="left", padx=2)
+        self.open_btn = ttk.Button(out, text=self.t("open_btn"), style="TButton", command=self.open_output)
+        self.open_btn.pack(side="left", padx=2)
+        self.out_hint_lbl = ttk.Label(out, text=self.t("out_hint"), style="CardSub.TLabel")
+        self.out_hint_lbl.pack(side="left", padx=8)
+
+        fmt_frame = ttk.Frame(card, style="Card.TFrame")
+        fmt_frame.pack(fill="x", pady=(0, 4))
+        self.fmt_label = ttk.Label(fmt_frame, text=self.t("fmt_label"), style="Card.TLabel")
+        self.fmt_label.pack(side="left")
+        self.fmt_var = tk.StringVar(value="mp3")
+        self.mp3_rb = ttk.Radiobutton(fmt_frame, text="MP3", variable=self.fmt_var, value="mp3",
+                                      style="Card.TRadiobutton", command=self._on_format_change)
+        self.ogg_rb = ttk.Radiobutton(fmt_frame, text="OGG Vorbis", variable=self.fmt_var, value="ogg_vorbis",
+                                      style="Card.TRadiobutton", command=self._on_format_change)
+        self.mp3_rb.pack(side="left", padx=(0, 10))
+        self.ogg_rb.pack(side="left")
+
+        qframe = ttk.Frame(card, style="Card.TFrame")
+        qframe.pack(fill="x", pady=(0, 2))
+        self.sr_label = ttk.Label(qframe, text=self.t("sr_label"), style="Card.TLabel")
+        self.sr_label.pack(side="left")
+        auto = self.t("auto_word")
+        self.sr_var = tk.StringVar(value=auto)
+        self.sr_combo = ttk.Combobox(qframe, textvariable=self.sr_var, state="readonly", width=10,
+                                     values=[auto, "48 kHz", "44.1 kHz", "32 kHz", "24 kHz",
+                                             "22.05 kHz", "16 kHz", "12 kHz", "11.025 kHz", "8 kHz"])
+        self.sr_combo.pack(side="left")
+        self.br_label = ttk.Label(qframe, text=self.t("br_label"), style="Card.TLabel")
+        self.br_label.pack(side="left", padx=(12, 0))
+        self.br_var = tk.StringVar(value=auto)
+        self.br_combo = ttk.Combobox(qframe, textvariable=self.br_var, state="readonly", width=8,
+                                     values=self._bitrate_options("mp3"))
+        self.br_combo.pack(side="left")
+        self.auto_hint_lbl = ttk.Label(qframe, text=self.t("auto_hint"), style="CardSub.TLabel")
+        self.auto_hint_lbl.pack(side="left", padx=10)
+
+        act = ttk.Frame(card, style="Card.TFrame")
+        act.pack(fill="x", pady=(4, 2))
+        self.start_btn = ttk.Button(act, text=self.t("start_btn"), style="Accent.TButton", command=self.on_convert)
+        self.start_btn.pack(side="right")
+
+        cols = ("col_file", "col_source_spec", "col_source_hints", "col_result", "col_output")
+        self.conv_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        for c, w in zip(cols, (220, 180, 200, 150, 300)):
+            self.conv_tree.heading(c, text=self.t(c))
+            self.conv_tree.column(c, width=w, anchor="center")
+        dsb = ttk.Scrollbar(frame, orient="vertical", command=self.conv_tree.yview)
+        self.conv_tree.configure(yscrollcommand=dsb.set)
+        self.conv_tree.pack(side="left", fill="both", expand=True)
+        dsb.pack(side="right", fill="y")
+        self.conv_tree.bind("<<TreeviewSelect>>", self.on_conv_select)
+
+        self.conv_detail = tk.Text(frame, height=3, wrap="word", state="disabled")
+        self.conv_detail.pack(fill="x", pady=(8, 2))
+
+        self._conv_total = 0
+        self._conv_done = 0
+        self._conv_created = 0
+        self._conv_skipped = 0
+        self._conv_failed = 0
+
+    # ------------------------------------------------------------------ 添加/清空
+    def add_files(self):
+        pattern = " ".join("*" + e for e in sorted(AUDIO_EXTS))
+        filetypes = [(self.t("filetype_audio"), pattern), (self.t("filetype_all"), "*.*")]
+        self._add_files(add_files_dialog(self.root, self.t("dlg_select_files"), filetypes))
+
+    def add_folder(self):
+        self._add_files(add_folder_dialog(self.root, self.t("dlg_select_folder")))
+
+    def _insert_row(self, tree, iid, values, tags=()):
+        n = len(tree.get_children())
+        zebra = ("odd",) if n % 2 else ("even",)
+        tree.insert("", "end", iid=iid, values=values, tags=tags or zebra)
+
+    def _add_files(self, paths: list[Path]):
+        new = []
+        for p in paths:
+            iid = _safe_resolve(p)
+            if iid in self.files:
+                continue
+            self.files[iid] = p
+            new.append((iid, p))
+        if not new:
+            return
+        for iid, p in new:
+            self.file_status[iid] = "unchecked"
+            self._insert_row(self.files_tree, iid, (p.name, str(p.parent), self.t("file_status_unchecked")))
+        self._persist()
+        self._refresh_counts()
+
+    def _persist(self):
+        save_files(list(self.files.values()))
+
+    def _forget_file(self, iid: str):
+        """从文件列表及所有状态/结果表中彻底移除一个 iid（不碰磁盘文件）。"""
+        self.files.pop(iid, None)
+        self.cache.pop(iid, None)
+        self.file_status.pop(iid, None)
+        self.ups_state.pop(iid, None)
+        self.comp_state.pop(iid, None)
+        self.conv_rows.pop(iid, None)
+        for tree in (self.ups_tree, self.comp_tree, self.conv_tree):
+            if tree.exists(iid):
+                tree.delete(iid)
+
+    def _render_file_row(self, iid: str):
+        p = self.files.get(iid)
+        if p is None or not self.files_tree.exists(iid):
+            return
+        st = self.file_status.get(iid, "unchecked")
+        self.files_tree.item(iid, values=(p.name, str(p.parent), self.t("file_status_" + st)))
+
+    def _render_ups_row(self, iid: str):
+        p = self.files.get(iid)
+        if p is None or not self.ups_tree.exists(iid):
+            return
+        st = self.ups_state.get(iid, "done")
+        d = self.cache.get(iid, {})
+        if st == "pending":
+            values = (p.name, self.t("checking_short"), "", "")
+        elif st == "error" or not d.get("info") or not d.get("spec"):
+            values = (p.name, self.t("failed_word"), "—", d.get("error", ""))
+        else:
+            info, spec = d["info"], d["spec"]
+            cutoff = "—" if spec.cutoff_khz is None else f"{spec.cutoff_khz:.1f} kHz"
+            values = (p.name, declared_spec(info), cutoff, self.t(VERDICT_KEY[spec.verdict]))
+        self.ups_tree.item(iid, values=values)
+
+    def _render_comp_row(self, iid: str):
+        p = self.files.get(iid)
+        if p is None or not self.comp_tree.exists(iid):
+            return
+        st = self.comp_state.get(iid, "pending")
+        d = self.cache.get(iid, {})
+        if st == "pending":
+            values = (p.name, "…", "…", "…", "…", "…")
+        elif st == "error" or d.get("report") is None:
+            values = (p.name, self.t("failed_word"), "", "", "", self.t("failed_word"))
+        else:
+            info, report = d["info"], d["report"]
+            fmt_rule, br_rule, sr_rule, _min_rule, no_up_rule = report.rules
+            if fmt_rule.status is compliance.RuleStatus.PASS:
+                fmt = self.t("fmt_pass_prefix") + ("MP3" if compliance.is_mp3(info) else "Ogg Vorbis")
+            elif fmt_rule.status is compliance.RuleStatus.FAIL:
+                fmt = self.t("fmt_fail_prefix") + (info.codec or self.t("format_word"))
+            else:
+                fmt = self.t("status_unknown")
+            values = (
+                p.name, fmt,
+                f"{self.t(STATUS_KEY[br_rule.status])} {info.avg_bitrate_kbps:.1f} kbps",
+                f"{self.t(STATUS_KEY[sr_rule.status])} {fmt_sr(info.sample_rate)}",
+                self.t(STATUS_KEY[no_up_rule.status]),
+                self.t(OVERALL_KEY[report.overall]),
+            )
+        self.comp_tree.item(iid, values=values)
+
+    def _render_conv_row(self, iid: str):
+        p = self.files.get(iid)
+        if p is None or not self.conv_tree.exists(iid):
+            return
+        row = self.conv_rows.get(iid, {"state": "analyzing", "message": ""})
+        state = row["state"]
+        d = self.cache.get(iid, {})
+        info = d.get("info")
+        if info:
+            spec, hints = declared_spec(info), self._hints(info, d.get("spec"))
+        else:
+            spec, hints = self.t("analyzing"), ""
+        if state == "analyzing":
+            values = (p.name, spec, hints, self.t("conv_pending"), "")
+        elif state == "read_error":
+            values = (p.name, self.t("failed_word"), "", self.t("conv_read_failed"), row.get("message", ""))
+        elif state == "converting":
+            values = (p.name, spec, hints, self.t("conv_converting"), "")
+        elif state == "created":
+            values = (p.name, spec, hints, self.t("conv_created"), row.get("message", ""))
+        elif state == "skipped_compliant":
+            values = (p.name, spec, hints, self.t("conv_skipped_compliant"),
+                      self.t("conv_msg_skipped_compliant"))
+        elif state == "skipped_unconfirmed":
+            values = (p.name, spec, hints, self.t("conv_skipped_unconfirmed"),
+                      row.get("message") or self.t("conv_msg_skipped_unconfirmed"))
+        elif state == "failed":
+            msg = row.get("message", "")
+            values = (p.name, spec, hints, self.t("conv_failed_prefix", msg=msg[:50]), msg)
+        else:  # ready
+            values = (p.name, spec, hints, self.t("conv_pending"), "")
+        self.conv_tree.item(iid, values=values)
+
+    def _set_conv_state(self, iid: str, state: str, message: str = "", tags=None):
+        self.conv_rows[iid] = {"state": state, "message": message}
+        if self.conv_tree.exists(iid):
+            if tags is not None:
+                self.conv_tree.item(iid, tags=tags)
+            self._render_conv_row(iid)
+
+    def _hints(self, info: analyzer.MediaInfo, spec) -> str:
+        parts = []
+        if info.lossless:
+            parts.append(self.t("hint_lossless"))
+        else:
+            parts.append(self.t("hint_lossy", kbps=info.avg_bitrate_kbps_int))
+        if (not info.lossless) and info.avg_bitrate_kbps_int < 128:
+            parts.append(self.t("hint_low"))
+        if spec is not None and spec.verdict in (analyzer.UpsampleVerdict.SUSPECTED_44_OR_LOWER,
+                                                 analyzer.UpsampleVerdict.SUSPECTED_48):
+            parts.append(self.t("hint_suspected"))
+        return self.t("hint_sep").join(parts)
+
+    def _spec_summary(self, spec) -> str:
+        if spec.cutoff_khz is None:
+            return self.t("spec_unanalyzable")
+        v = spec.verdict
+        if v is analyzer.UpsampleVerdict.STANDARD_RATE:
+            return self.t("spec_summary_standard")
+        key = {
+            analyzer.UpsampleVerdict.SUSPECTED_44_OR_LOWER: "spec_summary_suspect44",
+            analyzer.UpsampleVerdict.SUSPECTED_48: "spec_summary_suspect48",
+            analyzer.UpsampleVerdict.NO_EVIDENCE: "spec_summary_no_evidence",
+            analyzer.UpsampleVerdict.UNCERTAIN: "spec_summary_uncertain",
+        }.get(v, "spec_summary_uncertain")
+        return self.t(key, cutoff=spec.cutoff_khz)
+
+    def remove_selected(self):
+        """从列表中移除选中的文件（不删除磁盘上的音频），弹窗确认后保存。"""
+        if self.checking or self.converting:
+            return
+        sel = self.files_tree.selection()
+        if not sel:
+            messagebox.showinfo(self.t("dlg_remove_title"), self.t("dlg_remove_empty"), parent=self.root)
+            return
+        names = "\n".join("  " + self.files[iid].name for iid in sel)
+        if not messagebox.askokcancel(
+            self.t("dlg_remove_confirm_title"),
+            self.t("dlg_remove_confirm", names=names),
+            parent=self.root,
+        ):
+            return
+        for iid in sel:
+            self.files_tree.delete(iid)
+            self._forget_file(iid)
+        self._persist()
+        self._refresh_counts()
+        self.set_status("status_removed", n=len(sel))
+        # 清理被移除选中项留下的详情/图
+        if not self.ups_tree.selection():
+            self._set_text(self.ups_detail, "")
+            self.ups_canvas.delete("all")
+            self._last_spectrum = None
+        if not self.comp_tree.selection():
+            self._set_text(self.comp_detail, "")
+        if not self.conv_tree.selection():
+            self._set_text(self.conv_detail, "")
+
+    def refresh_list(self):
+        """重新扫描磁盘：移除已丢失/被删的音频，并后台更新仍存在文件的信息。"""
+        if self.checking or self.converting:
+            return
+        removed = [iid for iid, p in self.files.items()
+                   if not (p.is_file() and p.suffix.lower() in AUDIO_EXTS)]
+        for iid in removed:
+            self.files_tree.delete(iid)
+            self._forget_file(iid)
+        self._persist()
+        self._refresh_counts()
+        if removed:
+            self.set_status("status_refresh_removed", n=len(removed))
+        else:
+            self.set_status("status_refresh_ok")
+        # 后台重新探测仍存在的文件，更新源规格与质量提示
+        todo = list(self.files.keys())
+        if todo:
+            threading.Thread(target=self._precheck_worker, args=(todo,), daemon=True).start()
+
+    def clear_all(self):
+        if self.checking or self.converting:
+            return
+        self.files_tree.delete(*self.files_tree.get_children())
+        self.files.clear()
+        self.cache.clear()
+        self.file_status.clear()
+        self.conv_rows.clear()
+        self._clear_result_tabs()
+        self.set_status("status_ready")
+        self._persist()
+        self._refresh_counts()
+
+    def _clear_check_tabs(self):
+        self.ups_tree.delete(*self.ups_tree.get_children())
+        self.comp_tree.delete(*self.comp_tree.get_children())
+        self.ups_state.clear()
+        self.comp_state.clear()
+        self._set_text(self.ups_detail, "")
+        self._set_text(self.comp_detail, "")
+        self.ups_canvas.delete("all")
+        self._last_spectrum = None
+
+    def _clear_result_tabs(self):
+        self._clear_check_tabs()
+        self.conv_tree.delete(*self.conv_tree.get_children())
+        self.conv_rows.clear()
+        self._set_text(self.conv_detail, "")
+
+    # ------------------------------------------------------------------ 选中变化
+    def on_file_select(self, _event=None):
+        if self.converting:
+            return
+        sel = self.files_tree.selection()
+        self._rebuild_convert_list(sel)
+        self._refresh_counts()
+        # 为尚未分析的选中文件做预检（供转换页显示规格/提示）
+        todo = [iid for iid in sel if self.cache.get(iid, {}).get("info") is None]
+        if todo:
+            threading.Thread(target=self._precheck_worker, args=(todo,), daemon=True).start()
+
+    def _rebuild_convert_list(self, sel: list[str]):
+        self.conv_tree.delete(*self.conv_tree.get_children())
+        self.conv_rows = {}
+        for iid in sel:
+            p = self.files[iid]
+            d = self.cache.get(iid, {})
+            if d.get("info"):
+                self.conv_rows[iid] = {"state": "ready", "message": ""}
+            elif d.get("error"):
+                self.conv_rows[iid] = {"state": "read_error", "message": d["error"]}
+            else:
+                self.conv_rows[iid] = {"state": "analyzing", "message": ""}
+            self._insert_row(self.conv_tree, iid, (p.name, "", "", "", ""))
+            self._render_conv_row(iid)
+
+    def _precheck_worker(self, iids):
+        for iid in iids:
+            if iid not in self.files:
+                continue
+            path = self.files[iid]
+            try:
+                info = analyzer.probe_media(path)
+                spec = analyzer.analyze_upsampling(path, info)
+                self.post("precheck", iid, {"info": info, "spec": spec, "error": None})
+            except Exception as exc:  # noqa: BLE001
+                self.post("precheck", iid, {"info": None, "spec": None, "error": str(exc)})
+
+    def _handle_precheck(self, iid, payload):
+        d = self.cache.setdefault(iid, {})
+        if payload["error"]:
+            d["error"] = payload["error"]
+            if self.conv_tree.exists(iid):
+                self._set_conv_state(iid, "read_error", payload["error"])
+            return
+        d["info"] = payload["info"]
+        d["spec"] = payload["spec"]
+        if self.conv_tree.exists(iid):
+            self._set_conv_state(iid, "ready")
+
+    # ------------------------------------------------------------------ 检查
+    def on_check(self):
+        if self.checking or self.converting:
+            return
+        sel = self.files_tree.selection()
+        if not sel:
+            messagebox.showinfo(self.t("dlg_check_title"), self.t("dlg_check_empty"), parent=self.root)
+            return
+
+        self._clear_check_tabs()
+        for iid in sel:
+            p = self.files[iid]
+            self.ups_state[iid] = "pending"
+            self.comp_state[iid] = "pending"
+            self._insert_row(self.ups_tree, iid, (p.name, self.t("checking_short"), "", ""))
+            self._insert_row(self.comp_tree, iid, (p.name, "…", "…", "…", "…", "…"))
+
+        self.checking = True
+        self.check_btn.configure(state="disabled")
+        threading.Thread(target=self._check_worker, args=(sel,), daemon=True).start()
+
+    def _check_worker(self, iids):
+        total = len(iids)
+        for n, iid in enumerate(iids, 1):
+            if iid not in self.files:
+                continue
+            path = self.files[iid]
+            self.post("status", None, {"key": "status_checking", "kw": {"n": n, "total": total}})
+            try:
+                info = analyzer.probe_media(path)
+                spec = analyzer.analyze_upsampling(path, info)
+                report = compliance.check_file(path)
+                self.post("check", iid, {
+                    "info": info, "spec": spec, "report": report, "error": None,
+                })
+            except Exception as exc:  # noqa: BLE001
+                self.post("check", iid, {"info": None, "spec": None, "report": None,
+                                         "error": str(exc)})
+        self.post("check_done", None, {})
+
+    def _handle_check(self, iid, payload):
+        d = self.cache.setdefault(iid, {})
+        if payload["error"]:
+            d["error"] = payload["error"]
+            self.file_status[iid] = "failed"
+            self.files_tree.item(iid, tags=("st_failed",))
+            self._render_file_row(iid)
+            self.ups_state[iid] = "error"
+            self._render_ups_row(iid)
+            self.comp_state[iid] = "error"
+            if self.comp_tree.exists(iid):
+                self.comp_tree.item(iid, tags=("ov_noncompliant",))
+                self._render_comp_row(iid)
+            return
+
+        info, spec, report = payload["info"], payload["spec"], payload["report"]
+        d.update(info=info, spec=spec, report=report)
+        self.file_status[iid] = "checked"
+        self.files_tree.item(iid, tags=("st_checked",))
+        self._render_file_row(iid)
+        self.ups_state[iid] = "done"
+        self._render_ups_row(iid)
+        self.comp_state[iid] = "done"
+        if self.comp_tree.exists(iid):
+            self.comp_tree.item(iid, tags=(OVERALL_TAG[report.overall],))
+            self._render_comp_row(iid)
+
+        # 同步转换页（若当前选中）
+        if self.conv_tree.exists(iid):
+            self._set_conv_state(iid, "ready")
+
+    def _handle_check_done(self):
+        self.checking = False
+        self.check_btn.configure(state="normal")
+        self.set_status("status_check_done")
+
+    # ------------------------------------------------------------------ 升频结果选择
+    def on_ups_select(self, _event=None):
+        sel = self.ups_tree.selection()
+        self.ups_canvas.delete("all")
+        self._last_spectrum = None
+        if not sel:
+            self._set_text(self.ups_detail, "")
+            return
+        d = self.cache.get(sel[0], {})
+        if d.get("error"):
+            self._set_text(self.ups_detail, self.t("conv_failed_prefix", msg=d["error"]), "fail")
+            return
+        if not d.get("info"):
+            self._set_text(self.ups_detail, "")
+            return
+        info, spec = d["info"], d["spec"]
+        self._set_text(self.ups_detail, "")
+        self._append_text(self.ups_detail, self._spec_summary(spec) + "\n")
+        self._append_text(self.ups_detail, self.t("spectrum_note"), "muted")
+        self._last_spectrum = (info, spec)
+        self._draw_spectrum(info, spec)
+
+    def _draw_spectrum(self, info, spec):
+        c = self.ups_canvas
+        c.update_idletasks()
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 20 or h <= 20:
+            return
+        p = self.p
+        m = 52
+        nyq = info.sample_rate / 2.0
+        top, bottom = 14, h - 28
+
+        for db in (0, -25, -50, -75, -100):
+            y = top + (0.0 - db) / 100.0 * (bottom - top)
+            c.create_line(m, y, w - 8, y, fill=p["chart_grid"])
+            c.create_text(m - 8, y, text=f"{db} dB", anchor="e", font=self.font_small,
+                          fill=p["muted"])
+
+        if spec.freq_hz.size:
+            xs = m + spec.freq_hz / nyq * (w - m - 8)
+            ys = top + (0.0 - spec.level_db) / 100.0 * (bottom - top)
+            pts = [(float(x), float(y)) for x, y in zip(xs, ys)]
+            if len(pts) >= 2:
+                fill_pts = pts + [(pts[-1][0], bottom), (pts[0][0], bottom)]
+                c.create_polygon(fill_pts, fill=p["chart_fill"], outline="")
+                flat = [v for xy in pts for v in xy]
+                c.create_line(*flat, fill=p["chart_curve"], width=2)
+
+        for fhz in (22050, 24000):
+            if fhz < nyq:
+                x = m + fhz / nyq * (w - m - 8)
+                c.create_line(x, top, x, bottom, fill=p["ref_line"], dash=(3, 3))
+                c.create_text(x, bottom + 12, text=f"{fhz / 1000:.2f}k", anchor="n",
+                              font=self.font_small, fill=p["ref_line"])
+        if spec.cutoff_khz is not None and spec.cutoff_khz * 1000 < nyq:
+            x = m + spec.cutoff_khz * 1000 / nyq * (w - m - 8)
+            c.create_line(x, top, x, bottom, fill=p["cutoff_line"], dash=(2, 2))
+            c.create_text(x, top + 12, text=self.t("chart_cutoff", x=f"{spec.cutoff_khz:.1f}"), anchor="sw",
+                          font=self.font_small, fill=p["cutoff_line"])
+
+    # ------------------------------------------------------------------ 规则结果选择
+    def on_comp_select(self, _event=None):
+        sel = self.comp_tree.selection()
+        self._set_text(self.comp_detail, "")
+        if not sel:
+            return
+        d = self.cache.get(sel[0], {})
+        if d.get("error"):
+            self._set_text(self.comp_detail, self.t("conv_failed_prefix", msg=d["error"]), "fail")
+            return
+        report = d.get("report")
+        if not report:
+            return
+        tag_of = {
+            compliance.RuleStatus.PASS: "pass",
+            compliance.RuleStatus.UNKNOWN: "unknown",
+            compliance.RuleStatus.FAIL: "fail",
+        }
+        for r in report.rules:
+            summary, detail = i18n.localize_rule(self.lang, r)
+            key = "rule_line_detail" if detail else "rule_line"
+            line = self.t(key, status=self.t(STATUS_KEY[r.status]),
+                          name=self.t("rule_" + r.rule_id.value), summary=summary, detail=detail)
+            self._append_text(self.comp_detail, line + "\n", tag_of[r.status])
+        prov = self.t("provenance_used" if report.provenance_used else "provenance_unused")
+        self._append_text(self.comp_detail, self.t("provenance_label") + prov + "\n", "bold")
+        self._append_text(self.comp_detail, self.t("overall_label") + self.t(OVERALL_KEY[report.overall]),
+                          "bold")
+
+    # ------------------------------------------------------------------ 转换
+    def browse(self):
+        folder = filedialog.askdirectory(parent=self.root, title=self.t("dlg_choose_out"))
+        if folder:
+            self.out_var.set(folder)
+
+    def open_output(self):
+        entry = self.out_var.get().strip()
+        if entry:
+            p = Path(entry).expanduser()
+        elif self.files_tree.selection():
+            first = self.files[self.files_tree.selection()[0]]
+            p = first.parent / "converted"
+        else:
+            messagebox.showinfo(self.t("dlg_out_title"), self.t("dlg_out_none"), parent=self.root)
+            return
+        if not p.exists():
+            messagebox.showinfo(self.t("dlg_out_title"), self.t("dlg_out_missing", p=p), parent=self.root)
+            return
+        _open_path(p, self.t("dlg_open_failed"))
+
+    def _bitrate_options(self, fmt: str) -> list[str]:
+        auto = self.t("auto_word")
+        if fmt == "ogg_vorbis":
+            return [auto, "208", "192", "160", "144", "128", "112", "96", "80", "64", "56", "48"]
+        return [auto, "192", "160", "128", "112", "96", "80", "64", "56", "48", "40", "32"]
+
+    def _on_format_change(self):
+        opts = self._bitrate_options(self.fmt_var.get())
+        self.br_combo.configure(values=opts)
+        if self.br_var.get() not in opts:
+            self.br_var.set(self.t("auto_word"))
+
+    def on_convert(self):
+        if self.converting or self.checking:
+            return
+        sel = self.files_tree.selection()
+        if not sel:
+            messagebox.showinfo(self.t("dlg_convert_title"), self.t("dlg_convert_empty"), parent=self.root)
+            return
+
+        # 需要预检信息（判定是否需要低码率确认）
+        for iid in sel:
+            if self.cache.get(iid, {}).get("info") is None:
+                messagebox.showinfo(self.t("dlg_convert_title"), self.t("dlg_convert_busy"), parent=self.root)
+                return
+
+        target = converter.TargetFormat(self.fmt_var.get())
+        entry = self.out_var.get().strip()
+        output_dir = Path(entry) if entry else None
+
+        auto = self.t("auto_word")
+        sr_text = self.sr_var.get()
+        if sr_text == auto:
+            sample_rate_hz = None
+        else:
+            sample_rate_hz = int(round(float(sr_text.split()[0]) * 1000))
+        br_text = self.br_var.get()
+        bitrate_kbps = None if br_text == auto else int(br_text)
+
+        low_files = [self.files[iid].name for iid in sel
+                     if (not self.cache[iid]["info"].lossless)
+                     and self.cache[iid]["info"].avg_bitrate_kbps_int < 128]
+        confirm_ok = True
+        if low_files:
+            names = "\n".join("  " + n for n in low_files)
+            confirm_ok = messagebox.askokcancel(
+                self.t("dlg_low_title"),
+                self.t("dlg_low_msg", names=names),
+                parent=self.root,
+            )
+
+        jobs = []
+        for iid in sel:
+            info = self.cache[iid]["info"]
+            is_low = (not info.lossless) and info.avg_bitrate_kbps_int < 128
+            if is_low and not confirm_ok:
+                self._set_conv_state(iid, "skipped_unconfirmed", tags=("cv_skip",))
+                self._conv_skipped += 1
+                continue
+            jobs.append((iid, self.files[iid], is_low and confirm_ok))
+            self._set_conv_state(iid, "converting")
+
+        if not jobs:
+            self._finish_convert()
+            return
+
+        self.converting = True
+        self._conv_total = len(jobs)
+        self._conv_done = 0
+        self._set_convert_controls("disabled")
+        workers = min(4, max(1, os.cpu_count() or 2))
+        self.set_status("status_converting", done=0, total=self._conv_total)
+
+        def run(job):
+            iid, path, confirmed = job
+            res = converter.convert_one(path, target, output_dir,
+                                        source_is_highest_confirmed=confirmed,
+                                        sample_rate_hz=sample_rate_hz,
+                                        bitrate_kbps=bitrate_kbps)
+            self.post("convert", iid, {"result": res})
+
+        executor = ThreadPoolExecutor(max_workers=workers)
+        for j in jobs:
+            executor.submit(run, j)
+
+    def _handle_convert(self, iid, result: converter.ConvertResult):
+        if not self.conv_tree.exists(iid):
+            return
+        if result.action is converter.ConvertAction.CREATED:
+            self._set_conv_state(iid, "created", str(result.output), tags=("cv_ok",))
+            self._conv_created += 1
+        elif result.action is converter.ConvertAction.SKIPPED_ALREADY_COMPLIANT:
+            self._set_conv_state(iid, "skipped_compliant", tags=("cv_skip",))
+            self._conv_skipped += 1
+        elif result.action is converter.ConvertAction.SKIPPED_NOT_CONFIRMED:
+            self._set_conv_state(iid, "skipped_unconfirmed", tags=("cv_skip",))
+            self._conv_skipped += 1
+        else:
+            self._set_conv_state(iid, "failed", result.message, tags=("cv_fail",))
+            self._conv_failed += 1
+
+        self._conv_done += 1
+        self.set_status("status_converting", done=min(self._conv_done, self._conv_total),
+                        total=self._conv_total)
+        if self._conv_done >= self._conv_total:
+            self._finish_convert()
+
+    def _finish_convert(self):
+        self.converting = False
+        self._set_convert_controls("normal")
+        self.set_status("status_convert_done", created=self._conv_created,
+                        skipped=self._conv_skipped, failed=self._conv_failed)
+        self._conv_total = 0
+        self._conv_done = 0
+        self._conv_created = 0
+        self._conv_skipped = 0
+        self._conv_failed = 0
+
+    def _set_convert_controls(self, state):
+        for w in (self.out_entry, self.browse_btn, self.mp3_rb, self.ogg_rb,
+                  self.start_btn, self.sr_combo, self.br_combo):
+            w.configure(state=state)
+
+    def on_conv_select(self, _event=None):
+        sel = self.conv_tree.selection()
+        self._set_text(self.conv_detail, "")
+        if not sel:
+            return
+        iid = sel[0]
+        d = self.cache.get(iid, {})
+        p = self.files.get(iid)
+        if d.get("error"):
+            self._set_text(self.conv_detail, self.t("conv_failed_prefix", msg=d["error"]), "fail")
+            return
+        info = d.get("info")
+        if info:
+            self._set_text(self.conv_detail, self.t(
+                "conv_detail_source", path=p, spec=declared_spec(info),
+                hints=self._hints(info, d.get("spec"))))
+
+    # ------------------------------------------------------------------ 工具
+    def post(self, *msg):
+        self.queue.put(msg)
+
+    def set_status(self, key: str, **kwargs):
+        self._status_state = (key, kwargs)
+        self._refresh_status_text()
+
+    def _refresh_status_text(self):
+        key, kwargs = self._status_state
+        self.status_var.set(self.t(key, **kwargs))
+
+    def _append_text(self, widget: tk.Text, text: str, tag=None):
+        widget.configure(state="normal")
+        widget.insert("end", text, tag if tag else ())
+        widget.configure(state="disabled")
+
+    def _set_text(self, widget: tk.Text, text: str, tag=None):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text, tag if tag else ())
+        widget.configure(state="disabled")
+
+    def _poll(self):
+        try:
+            while True:
+                msg = self.queue.get_nowait()
+                self._dispatch(msg)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll)
+
+    def _dispatch(self, msg):
+        tag, iid, payload = msg
+        if tag == "status":
+            self.set_status(payload["key"], **payload["kw"])
+        elif tag == "precheck":
+            self._handle_precheck(iid, payload)
+        elif tag == "check":
+            self._handle_check(iid, payload)
+        elif tag == "check_done":
+            self._handle_check_done()
+        elif tag == "convert":
+            self._handle_convert(iid, payload["result"])
+
+    def on_close(self):
+        self.root.destroy()
+
+
+def main():
+    _enable_dpi_awareness()
+    root = tk.Tk()
+    app = App(root)
+    if not app.ffmpeg_ok:
+        messagebox.showwarning(app.t("dlg_ffmpeg_title"), app.env_warning, parent=root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
