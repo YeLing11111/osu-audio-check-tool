@@ -121,12 +121,28 @@ python -m pytest -q
 - 运行 `dist\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
 - `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
 
+## 使用打包后的 exe
+
+构建完成后，把 `dist\` 里的内容整理到一个文件夹即可直接运行：
+
+```text
+OsuAudioCheck.exe
+bin\ffmpeg.exe
+bin\ffprobe.exe
+assets\app.ico
+assets\app.png
+```
+
+- 无需安装 Python 或任何 pip 包。
+- 程序会从 exe 同目录的 `bin\` 定位 FFmpeg/ffprobe；`assets\` 用于设置窗口图标（`_set_window_icon()`）。
+- 音频文件列表与界面语言仍按原规则持久化（见“数据与配置位置”一节）：Windows 下存于 `%APPDATA%\AudioCheckTool\files.json` 与 `settings.json`。
+
 ## 说明与限制
 
 - 本工具只做离线本地处理，不提供在线下载、播放器、标签编辑、封面嵌入、任务暂停/取消/断点续转等功能。
 - 升频结论只是基于频谱证据的提示，真实高解析录音也可能因录制设备限制而缺少高频。
 - 来源记录是本工具的辅助凭证，并非防篡改审计。
 - 转换会保留文本元数据并丢弃封面。
-- Windows exe 打包见“打包成 exe（单目录，内置 FFmpeg）”一节。
+- Windows exe 打包见“打包成 exe（单文件 onefile，内置 FFmpeg）”一节。
 
 更完整的需求、判定语义与界面规格见 [`tech_spec.md`](tech_spec.md)。
