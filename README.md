@@ -105,9 +105,9 @@ python -m pytest -q
 
 部分测试依赖本机可用的 FFmpeg 及所需编码器；若检测不到环境，相关用例会自动跳过。
 
-## 打包成 exe（单文件 onefile，内置 FFmpeg）
+## 安装（内置 FFmpeg）
 
-使用自带的 `build.ps1`（PowerShell）：
+运行 `build.ps1`（PowerShell）：
 
 ```powershell
 # 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
@@ -123,7 +123,7 @@ python -m pytest -q
 
 ## 使用打包后的 exe
 
-构建完成后，把 `dist\` 里的内容整理到一个文件夹即可直接运行：
+构建完成后，在 `dist\` 里运行exe即可：
 
 ```text
 OsuAudioCheck.exe
