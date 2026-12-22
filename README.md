@@ -23,6 +23,8 @@
 
 运行 `build.ps1`（PowerShell）：
 
+<img width="165" height="32" alt="image" src="https://github.com/user-attachments/assets/c3e5207f-d1ad-4207-aa3d-7a461190f475" />
+
 ```powershell
 # 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
 .\build.ps1 -FfmpegDir "E:\path\to\ffmpeg\bin"
