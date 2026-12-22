@@ -39,6 +39,9 @@
 
 构建完成后，在 `dist\` 里运行exe即可：
 
+<img width="621" height="113" alt="image" src="https://github.com/user-attachments/assets/bf8920bd-4f77-4ef4-afa3-5199c76b248f" />
+
+
 ```text
 OsuAudioCheck.exe
 bin\ffmpeg.exe
