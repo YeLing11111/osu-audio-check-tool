@@ -1,6 +1,6 @@
 """app.py — Tkinter 界面。
 
-单一文件列表 + 三个结果板块（升频检查 / 规则检查 / 转换）。
+单一文件列表 + 四个结果板块（升频检查 / 规则检查 / 转换 / BPM 检测）。
 文件只需在一个地方添加/清空；选中后点“检查选中”才会运行升频与规则检查；
 转换板块展示同一份选中列表，用同一批文件进行转换。
 
@@ -22,6 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 import analyzer
+import bpm
 import compliance
 import converter
 import i18n
@@ -317,6 +318,7 @@ class App:
         self.ups_state: dict[str, str] = {}    # iid -> pending / done / error
         self.comp_state: dict[str, str] = {}   # iid -> pending / done / error
         self.conv_rows: dict[str, dict] = {}   # iid -> {state, message}
+        self.bpm_rows: dict[str, list[tuple[int, int]] | None] = {}  # iid -> (tempo, count) 列表，None 表示分析失败
         self._status_state: tuple[str, dict] = ("status_ready", {})
 
         self._build_header()
@@ -375,16 +377,19 @@ class App:
         self.remove_btn.configure(text=self.t("btn_remove"))
         self.clear_btn.configure(text=self.t("btn_clear"))
         self.check_btn.configure(text=self.t("btn_check"))
+        self.bpm_btn.configure(text=self.t("btn_bpm"))
         self.files_title_lbl.configure(text=self.t("files_title"))
         self._set_columns(self.files_tree, ("col_filename", "col_path", "col_status"))
         self.notebook.tab(self.ups_tab, text=self.t("tab_upsample"))
         self.notebook.tab(self.comp_tab, text=self.t("tab_compliance"))
         self.notebook.tab(self.conv_tab, text=self.t("tab_convert"))
+        self.notebook.tab(self.bpm_tab, text=self.t("tab_bpm"))
         self._set_columns(self.ups_tree, ("col_file", "col_audio_info", "col_bandwidth", "col_verdict"))
         self._set_columns(self.comp_tree, ("col_file", "col_format", "col_avg_bitrate",
                                            "col_sample_rate", "col_upcheck", "col_overall"))
         self._set_columns(self.conv_tree, ("col_file", "col_source_spec", "col_source_hints",
                                            "col_result", "col_output"))
+        self._set_columns(self.bpm_tree, ("col_bpm_file", "col_bpm_groups"))
         self.spec_lbl.configure(text=self.t("spectrum_title"))
         self.out_settings_card.configure(text=self.t("settings_title"))
         self.out_label.configure(text=self.t("out_label"))
@@ -415,6 +420,8 @@ class App:
             self._render_comp_row(iid)
         for iid in self.conv_tree.get_children():
             self._render_conv_row(iid)
+        for iid in self.bpm_tree.get_children():
+            self._render_bpm_row(iid)
 
         self._refresh_counts()
         self._refresh_status_text()
@@ -552,7 +559,7 @@ class App:
             "cv_fail": p["danger_bg"],
             "cv_skip": p["warning_bg"],
         }
-        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree):
+        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree, self.bpm_tree):
             for name, bg in specs.items():
                 tree.tag_configure(name, background=bg)
 
@@ -653,6 +660,8 @@ class App:
         self.clear_btn.pack(side="left", padx=(8, 0))
         self.check_btn = ttk.Button(bar, text=self.t("btn_check"), style="Accent.TButton", command=self.on_check)
         self.check_btn.pack(side="left", padx=(18, 0))
+        self.bpm_btn = ttk.Button(bar, text=self.t("btn_bpm"), style="TButton", command=self.on_bpm_check)
+        self.bpm_btn.pack(side="left", padx=(8, 0))
 
     # ------------------------------------------------------------------ 文件列表
     def _build_file_list(self):
@@ -692,7 +701,7 @@ class App:
         self.env_lbl = ttk.Label(bar, style="Sub.TLabel")
         self.env_lbl.pack(side="right", padx=(0, 10))
 
-    # ------------------------------------------------------------------ 三个板块
+    # ------------------------------------------------------------------ 四个板块
     def _build_notebook(self):
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 2))
@@ -700,6 +709,7 @@ class App:
         self._build_upsample_tab()
         self._build_compliance_tab()
         self._build_convert_tab()
+        self._build_bpm_tab()
 
     def _build_upsample_tab(self):
         frame = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
@@ -823,6 +833,21 @@ class App:
         self._conv_skipped = 0
         self._conv_failed = 0
 
+    def _build_bpm_tab(self):
+        frame = ttk.Frame(self.notebook, style="Card.TFrame", padding=10)
+        self.bpm_tab = frame
+        self.notebook.add(frame, text=self.t("tab_bpm"))
+
+        cols = ("col_bpm_file", "col_bpm_groups")
+        self.bpm_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        for c, w in zip(cols, (240, 420)):
+            self.bpm_tree.heading(c, text=self.t(c))
+            self.bpm_tree.column(c, width=w, anchor="center")
+        bsb = ttk.Scrollbar(frame, orient="vertical", command=self.bpm_tree.yview)
+        self.bpm_tree.configure(yscrollcommand=bsb.set)
+        self.bpm_tree.pack(side="left", fill="both", expand=True)
+        bsb.pack(side="right", fill="y")
+
     # ------------------------------------------------------------------ 添加/清空
     def add_files(self):
         pattern = " ".join("*" + e for e in sorted(AUDIO_EXTS))
@@ -864,7 +889,8 @@ class App:
         self.ups_state.pop(iid, None)
         self.comp_state.pop(iid, None)
         self.conv_rows.pop(iid, None)
-        for tree in (self.ups_tree, self.comp_tree, self.conv_tree):
+        self.bpm_rows.pop(iid, None)
+        for tree in (self.ups_tree, self.comp_tree, self.conv_tree, self.bpm_tree):
             if tree.exists(iid):
                 tree.delete(iid)
 
@@ -1065,6 +1091,8 @@ class App:
         self.conv_tree.delete(*self.conv_tree.get_children())
         self.conv_rows.clear()
         self._set_text(self.conv_detail, "")
+        self.bpm_tree.delete(*self.bpm_tree.get_children())
+        self.bpm_rows.clear()
 
     # ------------------------------------------------------------------ 选中变化
     def on_file_select(self, _event=None):
@@ -1192,6 +1220,61 @@ class App:
         self.checking = False
         self.check_btn.configure(state="normal")
         self.set_status("status_check_done")
+
+    # ------------------------------------------------------------------ BPM 检测
+    def on_bpm_check(self):
+        sel = self.files_tree.selection()
+        if not sel:
+            messagebox.showinfo(self.t("dlg_bpm_title"), self.t("dlg_bpm_empty"), parent=self.root)
+            return
+        for iid in sel:
+            if iid not in self.bpm_rows:
+                self.bpm_rows[iid] = []
+            p = self.files[iid]
+            if not self.bpm_tree.exists(iid):
+                self._insert_row(self.bpm_tree, iid, (p.name, self.t("bpm_none")))
+        for iid in sel:
+            threading.Thread(target=self._bpm_worker, args=(iid,), daemon=True).start()
+
+    def _bpm_worker(self, iid: str):
+        if iid not in self.files:
+            return
+        try:
+            groups = bpm.analyze_bpm(self.files[iid])
+        except Exception as exc:  # noqa: BLE001
+            self.post("bpm", iid, {"groups": None, "error": str(exc)})
+            return
+        if groups is None:
+            self.post("bpm", iid, {"groups": None, "error": self.t("bpm_error")})
+            return
+        self.post("bpm", iid, {"groups": groups, "error": None})
+
+    def _handle_bpm(self, iid, payload):
+        groups = payload.get("groups")
+        if groups is None:
+            self.bpm_rows[iid] = None
+        else:
+            self.bpm_rows[iid] = list(groups)
+        p = self.files.get(iid)
+        if p is not None and not self.bpm_tree.exists(iid):
+            self._insert_row(self.bpm_tree, iid, (p.name, self.t("bpm_none")))
+        if self.bpm_tree.exists(iid):
+            self._render_bpm_row(iid)
+
+    def _render_bpm_row(self, iid: str):
+        p = self.files.get(iid)
+        if p is None or not self.bpm_tree.exists(iid):
+            return
+        groups = self.bpm_rows.get(iid, [])
+        if groups is None:
+            values = (p.name, self.t("bpm_error"))
+        elif not groups:
+            values = (p.name, self.t("bpm_none"))
+        else:
+            sep = self.t("bpm_sep")
+            parts = [f"{tempo} ({count} samples)" for tempo, count in groups[:5]]
+            values = (p.name, sep.join(parts))
+        self.bpm_tree.item(iid, values=values)
 
     # ------------------------------------------------------------------ 升频结果选择
     def on_ups_select(self, _event=None):
@@ -1488,6 +1571,8 @@ class App:
             self._handle_check_done()
         elif tag == "convert":
             self._handle_convert(iid, payload["result"])
+        elif tag == "bpm":
+            self._handle_bpm(iid, payload)
 
     def on_close(self):
         self.root.destroy()
