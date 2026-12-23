@@ -75,6 +75,8 @@ THEMES = {
         "success_bg": "#E7F6EC",
         "warning_bg": "#FDF1E0",
         "danger_bg": "#FCE9E9",
+        "highlight_bg": "#FDE68A",
+        "highlight_fg": "#78350F",
         "chart_bg": "#FFFFFF",
         "chart_grid": "#EDF1F7",
         "chart_curve": "#2563EB",
@@ -101,6 +103,8 @@ THEMES = {
         "success_bg": "#12351F",
         "warning_bg": "#3A2A0F",
         "danger_bg": "#3A1618",
+        "highlight_bg": "#4A3B10",
+        "highlight_fg": "#FDE68A",
         "chart_bg": "#191C23",
         "chart_grid": "#2A2F3A",
         "chart_curve": "#4C8DFF",
@@ -389,7 +393,8 @@ class App:
                                            "col_sample_rate", "col_upcheck", "col_overall"))
         self._set_columns(self.conv_tree, ("col_file", "col_source_spec", "col_source_hints",
                                            "col_result", "col_output"))
-        self._set_columns(self.bpm_tree, ("col_bpm_file", "col_bpm_groups"))
+        self.bpm_file_head.configure(text=self.t("col_bpm_file"))
+        self.bpm_groups_head.configure(text=self.t("col_bpm_groups"))
         self.spec_lbl.configure(text=self.t("spectrum_title"))
         self.out_settings_card.configure(text=self.t("settings_title"))
         self.out_label.configure(text=self.t("out_label"))
@@ -420,8 +425,7 @@ class App:
             self._render_comp_row(iid)
         for iid in self.conv_tree.get_children():
             self._render_conv_row(iid)
-        for iid in self.bpm_tree.get_children():
-            self._render_bpm_row(iid)
+        self._render_bpm_view()
 
         self._refresh_counts()
         self._refresh_status_text()
@@ -466,6 +470,7 @@ class App:
         s.configure("CardSub.TLabel", background=surface, foreground=muted)
         s.configure("Title.TLabel", background=bg, foreground=text, font=self.font_title)
         s.configure("Section.TLabel", background=surface, foreground=text, font=self.font_section)
+        s.configure("CardHeading.TLabel", background=surface, foreground=muted, font=self.font_section)
 
         s.configure("TButton", padding=(12, 6), relief="solid", borderwidth=1,
                     background=surface, foreground=text, bordercolor=border,
@@ -540,6 +545,7 @@ class App:
             self._style_text(w)
         self.ups_canvas.configure(bg=p["chart_bg"],
                                   highlightbackground=border, highlightthickness=1)
+        self._style_bpm_view()
 
         self._update_env_indicator()
         self._refresh_theme_button()
@@ -559,7 +565,7 @@ class App:
             "cv_fail": p["danger_bg"],
             "cv_skip": p["warning_bg"],
         }
-        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree, self.bpm_tree):
+        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree):
             for name, bg in specs.items():
                 tree.tag_configure(name, background=bg)
 
@@ -660,8 +666,6 @@ class App:
         self.clear_btn.pack(side="left", padx=(8, 0))
         self.check_btn = ttk.Button(bar, text=self.t("btn_check"), style="Accent.TButton", command=self.on_check)
         self.check_btn.pack(side="left", padx=(18, 0))
-        self.bpm_btn = ttk.Button(bar, text=self.t("btn_bpm"), style="TButton", command=self.on_bpm_check)
-        self.bpm_btn.pack(side="left", padx=(8, 0))
 
     # ------------------------------------------------------------------ 文件列表
     def _build_file_list(self):
@@ -838,15 +842,40 @@ class App:
         self.bpm_tab = frame
         self.notebook.add(frame, text=self.t("tab_bpm"))
 
-        cols = ("col_bpm_file", "col_bpm_groups")
-        self.bpm_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
-        for c, w in zip(cols, (240, 420)):
-            self.bpm_tree.heading(c, text=self.t(c))
-            self.bpm_tree.column(c, width=w, anchor="center")
-        bsb = ttk.Scrollbar(frame, orient="vertical", command=self.bpm_tree.yview)
-        self.bpm_tree.configure(yscrollcommand=bsb.set)
-        self.bpm_tree.pack(side="left", fill="both", expand=True)
+        # BPM 检测按钮只放在 BPM 页签内部，切换到该页签时才可见
+        bar = ttk.Frame(frame, style="Card.TFrame")
+        bar.pack(side="top", fill="x", pady=(0, 8))
+        self.bpm_btn = ttk.Button(bar, text=self.t("btn_bpm"), style="Accent.TButton",
+                                  command=self.on_bpm_check)
+        self.bpm_btn.pack(side="left")
+
+        # 表头
+        head = ttk.Frame(frame, style="Card.TFrame", padding=(10, 6))
+        head.pack(side="top", fill="x")
+        head.columnconfigure(0, minsize=220)
+        head.columnconfigure(1, weight=1)
+        self.bpm_file_head = ttk.Label(head, text=self.t("col_bpm_file"),
+                                       style="CardHeading.TLabel", anchor="w")
+        self.bpm_file_head.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.bpm_groups_head = ttk.Label(head, text=self.t("col_bpm_groups"),
+                                         style="CardHeading.TLabel", anchor="w")
+        self.bpm_groups_head.grid(row=0, column=1, sticky="w")
+
+        # 结果区：用 Canvas + Frame 支持对单个 BPM 分组（样本数最高者）做局部高亮
+        body = ttk.Frame(frame, style="Card.TFrame")
+        body.pack(side="top", fill="both", expand=True)
+        self.bpm_canvas = tk.Canvas(body, highlightthickness=0, borderwidth=0)
+        bsb = ttk.Scrollbar(body, orient="vertical", command=self.bpm_canvas.yview)
+        self.bpm_canvas.configure(yscrollcommand=bsb.set)
+        self.bpm_canvas.pack(side="left", fill="both", expand=True)
         bsb.pack(side="right", fill="y")
+        self.bpm_list = tk.Frame(self.bpm_canvas, bg=self.p["surface"])
+        self.bpm_list_window = self.bpm_canvas.create_window(
+            (0, 0), window=self.bpm_list, anchor="nw")
+        self.bpm_list.bind("<Configure>", self._on_bpm_list_configure)
+        self.bpm_canvas.bind("<Configure>", self._on_bpm_canvas_configure)
+        self.bpm_canvas.bind("<MouseWheel>", self._on_bpm_mousewheel)
+        self.bpm_list.bind("<MouseWheel>", self._on_bpm_mousewheel)
 
     # ------------------------------------------------------------------ 添加/清空
     def add_files(self):
@@ -889,10 +918,13 @@ class App:
         self.ups_state.pop(iid, None)
         self.comp_state.pop(iid, None)
         self.conv_rows.pop(iid, None)
+        had_bpm = iid in self.bpm_rows
         self.bpm_rows.pop(iid, None)
-        for tree in (self.ups_tree, self.comp_tree, self.conv_tree, self.bpm_tree):
+        for tree in (self.ups_tree, self.comp_tree, self.conv_tree):
             if tree.exists(iid):
                 tree.delete(iid)
+        if had_bpm:
+            self._render_bpm_view()
 
     def _render_file_row(self, iid: str):
         p = self.files.get(iid)
@@ -1091,8 +1123,8 @@ class App:
         self.conv_tree.delete(*self.conv_tree.get_children())
         self.conv_rows.clear()
         self._set_text(self.conv_detail, "")
-        self.bpm_tree.delete(*self.bpm_tree.get_children())
         self.bpm_rows.clear()
+        self._render_bpm_view()
 
     # ------------------------------------------------------------------ 选中变化
     def on_file_select(self, _event=None):
@@ -1227,12 +1259,13 @@ class App:
         if not sel:
             messagebox.showinfo(self.t("dlg_bpm_title"), self.t("dlg_bpm_empty"), parent=self.root)
             return
+        changed = False
         for iid in sel:
             if iid not in self.bpm_rows:
                 self.bpm_rows[iid] = []
-            p = self.files[iid]
-            if not self.bpm_tree.exists(iid):
-                self._insert_row(self.bpm_tree, iid, (p.name, self.t("bpm_none")))
+                changed = True
+        if changed:
+            self._render_bpm_view()
         for iid in sel:
             threading.Thread(target=self._bpm_worker, args=(iid,), daemon=True).start()
 
@@ -1255,26 +1288,83 @@ class App:
             self.bpm_rows[iid] = None
         else:
             self.bpm_rows[iid] = list(groups)
-        p = self.files.get(iid)
-        if p is not None and not self.bpm_tree.exists(iid):
-            self._insert_row(self.bpm_tree, iid, (p.name, self.t("bpm_none")))
-        if self.bpm_tree.exists(iid):
-            self._render_bpm_row(iid)
+        self._render_bpm_view()
 
-    def _render_bpm_row(self, iid: str):
-        p = self.files.get(iid)
-        if p is None or not self.bpm_tree.exists(iid):
+    def _style_bpm_view(self):
+        """按当前主题刷新 BPM 结果区背景，并重绘行（含高亮）。"""
+        self.bpm_canvas.configure(bg=self.p["surface"])
+        self.bpm_list.configure(bg=self.p["surface"])
+        self._render_bpm_view()
+
+    def _on_bpm_list_configure(self, _event=None):
+        self.bpm_canvas.configure(scrollregion=self.bpm_canvas.bbox("all"))
+
+    def _on_bpm_canvas_configure(self, event):
+        self.bpm_canvas.itemconfigure(self.bpm_list_window, width=event.width)
+
+    def _on_bpm_mousewheel(self, event):
+        step = int(-event.delta / 120)
+        if step == 0:
+            step = -1 if event.delta > 0 else 1
+        self.bpm_canvas.yview_scroll(step, "units")
+
+    def _bind_bpm_wheel(self, widget):
+        widget.bind("<MouseWheel>", self._on_bpm_mousewheel)
+
+    def _bpm_cell_label(self, parent, text, bg, fg, font):
+        lbl = tk.Label(parent, text=text, bg=bg, fg=fg, font=font, anchor="w")
+        lbl.pack(side="left")
+        self._bind_bpm_wheel(lbl)
+        return lbl
+
+    def _render_bpm_view(self):
+        """重建 BPM 结果列表，并高亮每个文件样本数最高的 BPM 分组。"""
+        if not hasattr(self, "bpm_list"):
             return
-        groups = self.bpm_rows.get(iid, [])
-        if groups is None:
-            values = (p.name, self.t("bpm_error"))
-        elif not groups:
-            values = (p.name, self.t("bpm_none"))
-        else:
-            sep = self.t("bpm_sep")
-            parts = [f"{tempo} ({count} samples)" for tempo, count in groups[:5]]
-            values = (p.name, sep.join(parts))
-        self.bpm_tree.item(iid, values=values)
+        for w in self.bpm_list.winfo_children():
+            w.destroy()
+        p = self.p
+        sep = self.t("bpm_sep")
+        row_idx = 0
+        for iid, groups in self.bpm_rows.items():
+            path = self.files.get(iid)
+            if path is None:
+                continue
+            row_bg = p["surface_alt"] if row_idx % 2 else p["surface"]
+            row_idx += 1
+            row = tk.Frame(self.bpm_list, bg=row_bg, padx=10, pady=6)
+            row.pack(fill="x", anchor="w")
+            row.columnconfigure(0, minsize=220)
+            row.columnconfigure(1, weight=1)
+            self._bind_bpm_wheel(row)
+
+            name_lbl = tk.Label(row, text=path.name, bg=row_bg, fg=p["text"],
+                                font=self.font_base, anchor="w")
+            name_lbl.grid(row=0, column=0, sticky="w", padx=(0, 12))
+            self._bind_bpm_wheel(name_lbl)
+
+            gc = tk.Frame(row, bg=row_bg)
+            gc.grid(row=0, column=1, sticky="w")
+            self._bind_bpm_wheel(gc)
+            if groups is None:
+                self._bpm_cell_label(gc, self.t("bpm_error"), row_bg, p["danger"], self.font_base)
+            elif not groups:
+                self._bpm_cell_label(gc, self.t("bpm_none"), row_bg, p["muted"], self.font_base)
+            else:
+                for idx, (tempo, count) in enumerate(groups[:5]):
+                    if idx > 0:
+                        self._bpm_cell_label(gc, sep, row_bg, p["muted"], self.font_base)
+                    text = f"{tempo} ({count} samples)"
+                    if idx == 0:
+                        # groups 已按 count 降序，第 1 组即样本数最高的 BPM
+                        lbl = tk.Label(gc, text=text, bg=p["highlight_bg"], fg=p["highlight_fg"],
+                                       font=self.font_bold, padx=6, pady=1)
+                        lbl.pack(side="left")
+                        self._bind_bpm_wheel(lbl)
+                    else:
+                        self._bpm_cell_label(gc, text, row_bg, p["text"], self.font_base)
+        self.bpm_canvas.update_idletasks()
+        self.bpm_canvas.configure(scrollregion=self.bpm_canvas.bbox("all"))
 
     # ------------------------------------------------------------------ 升频结果选择
     def on_ups_select(self, _event=None):
