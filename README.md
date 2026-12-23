@@ -24,6 +24,9 @@
 
 普通用户直接使用安装包即可，**无需安装 Python 或 FFmpeg**。
 
+👇
+
+[![Download Setup](https://img.shields.io/badge/Download-v0.0.2-blue)](https://github.com/YeLing11111/osu-audio-check-tool/releases/download/v0.0.2/OsuAudioCheck-Setup-0.0.2.exe)
 1. 从 GitHub Releases 下载 `OsuAudioCheck-Setup-0.0.2.exe`（或最新版本）。
 2. 双击运行安装包。如果 Windows SmartScreen 提示“Windows 已保护你的电脑”，点击“更多信息”→“仍要运行”（安装包目前未做代码签名）。
 3. 按安装向导操作：
