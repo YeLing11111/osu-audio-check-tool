@@ -20,42 +20,76 @@
 <img width="1378" height="375" alt="image" src="https://github.com/user-attachments/assets/698d21fd-29e8-40da-83e3-a2f6b70c9852" />
 
 
-## 安装（内置 FFmpeg）
+## 安装（Windows 安装包）
 
-运行 `build.ps1`（PowerShell）：
+普通用户直接使用安装包即可，**无需安装 Python 或 FFmpeg**。
 
-<img width="165" height="32" alt="image" src="https://github.com/user-attachments/assets/c3e5207f-d1ad-4207-aa3d-7a461190f475" />
+1. 从 GitHub Releases 下载 `OsuAudioCheck-Setup-0.0.2.exe`（或最新版本）。
+2. 双击运行安装包。如果 Windows SmartScreen 提示“Windows 已保护你的电脑”，点击“更多信息”→“仍要运行”（安装包目前未做代码签名）。
+3. 按安装向导操作：
+   - 选择安装模式：默认“仅为我安装”，不需要管理员权限；如需安装到公共目录，可选择“为所有用户安装”。
+   - 在“选择目标位置”页面可以点击“浏览”或直接修改安装目录。默认是 `%LOCALAPPDATA%\Programs\OsuAudioCheck`，也可以改成例如 `D:\Apps\OsuAudioCheck`。如果所选目录没有写入权限，向导会提示更换目录。
+   - 默认创建开始菜单快捷方式，可勾选是否创建桌面快捷方式。
+4. 点击“安装”，完成后可勾选“立即运行 OsuAudioCheck”。
+5. 以后双击桌面快捷方式，或从开始菜单启动 **OsuAudioCheck** 即可。
 
-```powershell
-# 假设 PyInstaller 已装好（脚本会自动补装），FFmpeg 目录中应含 ffmpeg.exe 和 ffprobe.exe
-.\build.ps1 -FfmpegDir "E:\path\to\ffmpeg\bin"
-```
+安装包已内置 Python 运行时、numpy、`ffmpeg.exe`、`ffprobe.exe` 与图标资源，目标电脑无需安装 Python、FFmpeg，也无需配置 `PATH`。
 
-说明：
+- **静默安装 / 指定目录（可选）**：
 
-- 脚本会创建项目根目录下的 `bin\`，把 `ffmpeg.exe` / `ffprobe.exe` 复制进去，并用 PyInstaller 打成**单文件**（`--windowed` 无控制台窗口），输出在 `dist\OsuAudioCheck.exe`。
-- exe 会带上 `assets\app.ico`（作为窗口图标），且 `bin\` 与 `assets\` 也会复制到 `dist\`（exe 同目录），供程序定位 FFmpeg 与加载资源。
-- 运行 `dist\OsuAudioCheck.exe` 即可；无需手动设置 `PATH`，程序会从 exe 同目录的 `bin\` 定位 FFmpeg。
-- `build.ps1` 默认使用 `.venv\Scripts\python.exe`（若不存在则用系统 `py`）；如需指定 python，用 `-Python <路径>`。
+  ```powershell
+  OsuAudioCheck-Setup-0.0.2.exe /VERYSILENT /DIR="D:\Apps\OsuAudioCheck"
+  ```
 
-## 使用打包后的 exe
+- **卸载**：在 Windows“设置 → 应用 → 已安装的应用”中找到 OsuAudioCheck 卸载，或从开始菜单卸载。卸载会删除安装目录与快捷方式，但默认保留 `%APPDATA%\AudioCheckTool` 中的文件列表与语言设置；如需彻底清理请手动删除该目录。
 
-构建完成后，在 `dist\` 里运行exe即可：
+### 免安装版（dist 目录）
 
-<img width="621" height="113" alt="image" src="https://github.com/user-attachments/assets/bf8920bd-4f77-4ef4-afa3-5199c76b248f" />
-
+构建时也会在 `dist\` 生成免安装版：
 
 ```text
-OsuAudioCheck.exe
-bin\ffmpeg.exe
-bin\ffprobe.exe
-assets\app.ico
-assets\app.png
+dist\
+├── OsuAudioCheck.exe
+├── bin\ffmpeg.exe
+├── bin\ffprobe.exe
+└── assets\app.ico / app.png
 ```
 
-- 无需安装 Python 或任何 pip 包。
-- 程序会从 exe 同目录的 `bin\` 定位 FFmpeg/ffprobe；`assets\` 用于设置窗口图标（`_set_window_icon()`）。
-- 音频文件列表与界面语言仍按原规则持久化（见“数据与配置位置”一节）：Windows 下存于 `%APPDATA%\AudioCheckTool\files.json` 与 `settings.json`。
+将 `OsuAudioCheck.exe` 连同同目录的 `bin\`、`assets\` 一起复制到任意位置，双击 `OsuAudioCheck.exe` 即可运行（不要只单独复制 exe）。
+
+## 开发者构建（build.ps1）
+
+需要 Windows、Python 3.11+、[Inno Setup 6](https://jrsoftware.org/isinfo.php)，以及一份包含 `ffmpeg.exe` / `ffprobe.exe` 的 FFmpeg 目录。
+
+1. 安装 Inno Setup 6（仅打包机器需要）：
+
+   ```powershell
+   winget install --id JRSoftware.InnoSetup -e
+   ```
+
+2. 在项目根目录（能看到 `build.ps1` 的目录）运行：
+
+   ```powershell
+   .\build.ps1 -FfmpegDir "E:\tools\ffmpeg\bin" -Version "0.0.2"
+   ```
+
+   - 脚本会自动安装 `requirements.txt` 依赖与 PyInstaller，然后用 PyInstaller 生成 `dist\OsuAudioCheck.exe` 并复制 `bin\`、`assets\`，最后调用 Inno Setup 生成 `dist\OsuAudioCheck-Setup-0.0.2.exe`。
+   - `-FfmpegDir` 必须指向包含 `ffmpeg.exe` 和 `ffprobe.exe` 的目录（不是压缩包或上一级目录）。
+   - `-Version` 指定安装包版本号（默认 `0.0.2`）。
+   - `-Python` 指定使用的 Python（默认优先 `.venv\Scripts\python.exe`，否则用 `py`）。
+   - `-InnoSetup` 指定 `ISCC.exe` 路径（默认自动查找常见安装位置和 `PATH`）。
+   - `-SkipInstaller` 只生成免安装版 exe，不生成安装包。
+   - 如果 PowerShell 提示“在此系统上禁止运行脚本”，改用：
+
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\build.ps1 -FfmpegDir "E:\tools\ffmpeg\bin"
+     ```
+
+常见问题：
+
+- `找不到 ...\ffmpeg.exe`：检查 `-FfmpegDir` 是否指向解压后的 `bin` 目录。
+- 找不到 `ISCC.exe`：先执行 `winget install --id JRSoftware.InnoSetup -e`，或通过 `-InnoSetup` 指定路径。
+- 构建失败：确认当前 Python 环境依赖已安装，必要时删除 `build\`、`dist\` 后重试。
 
 
 ## 环境要求
@@ -133,6 +167,8 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
 ├── compliance.py     # 5 条合规规则与来源记录读取
 ├── converter.py      # 受规则约束的 MP3 / Ogg Vorbis 转换与来源记录写入
 ├── i18n.py           # 简体中文 / 繁體中文 / English / Русский 文案
+├── build.ps1         # 一键构建免安装 exe 与 Windows 安装包
+├── installer/        # Inno Setup 安装包脚本与中文语言文件
 ├── assets/
 │   ├── app.ico       # 多尺寸窗口/任务栏图标
 │   └── app.png       # 256×256 PNG 图标（非 Windows 回退）
