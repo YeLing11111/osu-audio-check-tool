@@ -875,11 +875,18 @@ class App:
         bar.pack(side="top", fill="x", pady=(0, 8))
         self.bpm_btn = ttk.Button(bar, text=self.t("btn_bpm"), style="Accent.TButton",
                                   command=self.on_bpm_check)
-        self.bpm_btn.pack(side="right")
+        # BPM 检测按钮距右侧边框 30px
+        self.bpm_btn.pack(side="right", padx=(0, 30))
 
-        # 表头（“文件”“分组”“offset详情”居中）
-        head = ttk.Frame(frame, style="Card.TFrame", padding=(10, 6))
-        head.pack(side="top", fill="x")
+        # 结果区与表头共用同一网格列宽，保证三列（文件 / 分组 / offset详情）上下对齐
+        body = ttk.Frame(frame, style="Card.TFrame")
+        body.pack(side="top", fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        # 表头（“文件”“分组”居中；“offset详情”靠右并距右边框 20px）
+        head = ttk.Frame(body, style="Card.TFrame", padding=(10, 6))
+        head.grid(row=0, column=0, sticky="ew")
         head.columnconfigure(0, minsize=220)
         head.columnconfigure(1, weight=1)
         head.columnconfigure(2, minsize=120)
@@ -891,16 +898,14 @@ class App:
         self.bpm_groups_head.grid(row=0, column=1, sticky="ew")
         self.bpm_detail_head = ttk.Label(head, text=self.t("col_bpm_offset_detail"),
                                          style="CardHeading.TLabel", anchor="center")
-        self.bpm_detail_head.grid(row=0, column=2, sticky="ew")
+        self.bpm_detail_head.grid(row=0, column=2, sticky="e", padx=(0, 20))
 
         # 结果区：用 Canvas + Frame 支持对单个 BPM 分组（样本数最高者）做局部高亮
-        body = ttk.Frame(frame, style="Card.TFrame")
-        body.pack(side="top", fill="both", expand=True)
         self.bpm_canvas = tk.Canvas(body, highlightthickness=0, borderwidth=0)
         bsb = ttk.Scrollbar(body, orient="vertical", command=self.bpm_canvas.yview)
         self.bpm_canvas.configure(yscrollcommand=bsb.set)
-        self.bpm_canvas.pack(side="left", fill="both", expand=True)
-        bsb.pack(side="right", fill="y")
+        self.bpm_canvas.grid(row=1, column=0, sticky="nsew")
+        bsb.grid(row=1, column=1, sticky="ns")
         self.bpm_list = tk.Frame(self.bpm_canvas, bg=self.p["surface"])
         self.bpm_list_window = self.bpm_canvas.create_window(
             (0, 0), window=self.bpm_list, anchor="nw")
@@ -1511,7 +1516,8 @@ class App:
                 command=lambda iid=iid: self._open_bpm_offsets_dialog(iid))
             if not can_detail:
                 detail_btn.state(["disabled"])
-            detail_btn.grid(row=0, column=2)
+            # 详情按钮靠右并距右边框 20px，与表头对齐
+            detail_btn.grid(row=0, column=2, sticky="e", padx=(0, 20))
             self._bind_bpm_wheel(detail_btn)
         self.bpm_canvas.update_idletasks()
         self.bpm_canvas.configure(scrollregion=self.bpm_canvas.bbox("all"))
