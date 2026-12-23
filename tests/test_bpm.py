@@ -108,3 +108,35 @@ def test_analyze_bpm_tempo_stays_in_range(tmp_path, monkeypatch):
     assert res is not None
     for tempo, _ in res:
         assert 90 <= tempo <= 180
+
+
+def test_analyze_bpm_detailed_missing_file():
+    groups, code, detail = bpm.analyze_bpm_detailed(Path("X:/nope.mp3"))
+    assert groups is None and code == "missing" and detail == ""
+
+
+def test_analyze_bpm_detailed_decode_failure(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: (None, "decode", "ffmpeg error"))
+    groups, code, detail = bpm.analyze_bpm_detailed(f)
+    assert groups is None and code == "decode" and detail == "ffmpeg error"
+
+
+def test_analyze_bpm_detailed_short_audio(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = np.zeros(1000, dtype=np.float32)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, code, detail = bpm.analyze_bpm_detailed(f)
+    assert groups == [] and code == "too_short" and detail == ""
+
+
+def test_analyze_bpm_detailed_success(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track()
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, code, detail = bpm.analyze_bpm_detailed(f)
+    assert groups is not None and groups[0][0] == 120
+    assert code is None and detail == ""

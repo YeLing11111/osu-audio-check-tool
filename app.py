@@ -56,6 +56,18 @@ OVERALL_TAG = {
     compliance.OverallStatus.NEEDS_REVIEW: "ov_review",
 }
 
+# BPM 失败类型 -> 界面文案键
+BPM_ERROR_KEYS = {
+    "missing": "bpm_err_missing",
+    "probe": "bpm_err_probe",
+    "ffmpeg": "bpm_err_ffmpeg",
+    "decode": "bpm_err_decode",
+    "empty": "bpm_err_empty",
+    "too_short": "bpm_err_too_short",
+    "unknown": "bpm_err_unknown",
+}
+BPM_ERRORS_WITH_DETAIL = {"probe", "ffmpeg", "decode", "unknown"}
+
 # --------------------------------------------------------------------------- 主题
 THEMES = {
     "light": {
@@ -323,6 +335,9 @@ class App:
         self.comp_state: dict[str, str] = {}   # iid -> pending / done / error
         self.conv_rows: dict[str, dict] = {}   # iid -> {state, message}
         self.bpm_rows: dict[str, list[tuple[int, int]] | None] = {}  # iid -> (tempo, count) 列表，None 表示分析失败
+        self.bpm_pending: set[str] = set()      # 正在分析 BPM 的 iid
+        self._toast = None
+        self._toast_after = None
         self._status_state: tuple[str, dict] = ("status_ready", {})
 
         self._build_header()
@@ -918,8 +933,9 @@ class App:
         self.ups_state.pop(iid, None)
         self.comp_state.pop(iid, None)
         self.conv_rows.pop(iid, None)
-        had_bpm = iid in self.bpm_rows
+        had_bpm = iid in self.bpm_rows or iid in self.bpm_pending
         self.bpm_rows.pop(iid, None)
+        self.bpm_pending.discard(iid)
         for tree in (self.ups_tree, self.comp_tree, self.conv_tree):
             if tree.exists(iid):
                 tree.delete(iid)
@@ -1124,6 +1140,7 @@ class App:
         self.conv_rows.clear()
         self._set_text(self.conv_detail, "")
         self.bpm_rows.clear()
+        self.bpm_pending.clear()
         self._render_bpm_view()
 
     # ------------------------------------------------------------------ 选中变化
@@ -1259,36 +1276,118 @@ class App:
         if not sel:
             messagebox.showinfo(self.t("dlg_bpm_title"), self.t("dlg_bpm_empty"), parent=self.root)
             return
-        changed = False
+        start = []
         for iid in sel:
-            if iid not in self.bpm_rows:
-                self.bpm_rows[iid] = []
-                changed = True
-        if changed:
-            self._render_bpm_view()
-        for iid in sel:
+            self.bpm_rows.setdefault(iid, [])
+            if iid not in self.bpm_pending:
+                self.bpm_pending.add(iid)
+                start.append(iid)
+        self._render_bpm_view()
+        for iid in start:
             threading.Thread(target=self._bpm_worker, args=(iid,), daemon=True).start()
 
     def _bpm_worker(self, iid: str):
         if iid not in self.files:
             return
         try:
-            groups = bpm.analyze_bpm(self.files[iid])
+            groups, code, detail = bpm.analyze_bpm_detailed(self.files[iid])
         except Exception as exc:  # noqa: BLE001
-            self.post("bpm", iid, {"groups": None, "error": str(exc)})
+            self.post("bpm", iid, {"groups": None, "error_code": "unknown",
+                                   "error_detail": str(exc)})
             return
-        if groups is None:
-            self.post("bpm", iid, {"groups": None, "error": self.t("bpm_error")})
-            return
-        self.post("bpm", iid, {"groups": groups, "error": None})
+        self.post("bpm", iid, {"groups": groups, "error_code": code,
+                               "error_detail": detail})
+
+    def _bpm_error_text(self, code, detail: str = "") -> str:
+        key = BPM_ERROR_KEYS.get(code or "")
+        if key is None:
+            detail = detail or self.t("bpm_error")
+            return self.t("bpm_err_unknown", detail=detail)
+        if code in BPM_ERRORS_WITH_DETAIL:
+            return self.t(key, detail=detail or self.t("unknown_word"))
+        return self.t(key)
 
     def _handle_bpm(self, iid, payload):
+        self.bpm_pending.discard(iid)
+        if iid not in self.files:
+            return
         groups = payload.get("groups")
+        code = payload.get("error_code")
+        detail = payload.get("error_detail") or ""
+        legacy_error = payload.get("error")
         if groups is None:
             self.bpm_rows[iid] = None
-        else:
-            self.bpm_rows[iid] = list(groups)
+            if code:
+                reason = self._bpm_error_text(code, detail)
+            elif legacy_error:
+                reason = str(legacy_error)
+            else:
+                reason = self.t("bpm_error")
+            self._render_bpm_view()
+            self._show_toast(self.t("bpm_error_title"), reason, "error")
+            return
+        self.bpm_rows[iid] = list(groups)
         self._render_bpm_view()
+        if not groups and code:
+            self._show_toast(self.t("bpm_error_title"),
+                             self._bpm_error_text(code, detail), "error")
+
+    def _show_toast(self, title: str, message: str, kind: str = "error",
+                    duration_ms: int = 7000):
+        """在窗口右下角弹出提示框（用于 BPM 分析错误等），数秒后自动关闭。"""
+        self._hide_toast()
+        p = self.p
+        accent = p["danger"] if kind == "error" else p["warning"]
+        bg = p["danger_bg"] if kind == "error" else p["warning_bg"]
+        toast = tk.Toplevel(self.root)
+        toast.withdraw()
+        toast.overrideredirect(True)
+        outer = tk.Frame(toast, bg=accent, padx=1, pady=1)
+        outer.pack(fill="both", expand=True)
+        body = tk.Frame(outer, bg=bg, padx=12, pady=8)
+        body.pack(fill="both", expand=True)
+        title_lbl = tk.Label(body, text=title, bg=bg, fg=accent,
+                             font=self.font_bold, anchor="w", justify="left")
+        title_lbl.pack(fill="x", anchor="w")
+        msg_lbl = tk.Label(body, text=message, bg=bg, fg=p["text"],
+                           font=self.font_base, anchor="w", justify="left",
+                           wraplength=360)
+        msg_lbl.pack(fill="x", anchor="w", pady=(3, 0))
+        close_lbl = tk.Label(body, text="×", bg=bg, fg=p["muted"],
+                             font=self.font_bold, cursor="hand2")
+        close_lbl.place(relx=1.0, y=0, anchor="ne", x=-4)
+        close_lbl.bind("<Button-1>", lambda _e: self._hide_toast())
+        for w in (toast, outer, body, msg_lbl):
+            w.bind("<Button-1>", lambda _e: self._hide_toast())
+        toast.update_idletasks()
+        w = max(260, min(400, toast.winfo_reqwidth()))
+        h = toast.winfo_reqheight()
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        rw, rh = self.root.winfo_width(), self.root.winfo_height()
+        x = rx + rw - w - 20
+        y = ry + rh - h - 20
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        toast.geometry(f"{w}x{h}+{x}+{y}")
+        toast.deiconify()
+        toast.lift()
+        self._toast = toast
+        self._toast_after = self.root.after(duration_ms, self._hide_toast)
+
+    def _hide_toast(self):
+        if self._toast_after is not None:
+            try:
+                self.root.after_cancel(self._toast_after)
+            except tk.TclError:
+                pass
+            self._toast_after = None
+        if self._toast is not None:
+            try:
+                self._toast.destroy()
+            except tk.TclError:
+                pass
+            self._toast = None
 
     def _style_bpm_view(self):
         """按当前主题刷新 BPM 结果区背景，并重绘行（含高亮）。"""
@@ -1346,7 +1445,9 @@ class App:
             gc = tk.Frame(row, bg=row_bg)
             gc.grid(row=0, column=1)
             self._bind_bpm_wheel(gc)
-            if groups is None:
+            if iid in self.bpm_pending:
+                self._bpm_cell_label(gc, self.t("bpm_analyzing"), row_bg, p["muted"], self.font_base)
+            elif groups is None:
                 self._bpm_cell_label(gc, self.t("bpm_error"), row_bg, p["danger"], self.font_base)
             elif not groups:
                 self._bpm_cell_label(gc, self.t("bpm_none"), row_bg, p["muted"], self.font_base)
@@ -1665,6 +1766,7 @@ class App:
             self._handle_bpm(iid, payload)
 
     def on_close(self):
+        self._hide_toast()
         self.root.destroy()
 
 

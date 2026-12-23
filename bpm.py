@@ -27,29 +27,48 @@ import analyzer
 # 解码
 # ---------------------------------------------------------------------------
 
-def _decode_audio(path: Path) -> tuple[np.ndarray, int, int] | None:
-    """用 ffmpeg 解码为与源一致的声道数、采样率的 float32 交织样本。"""
+def _decode_audio_detailed(
+    path: Path,
+) -> tuple[tuple[np.ndarray, int, int] | None, str | None, str]:
+    """用 ffmpeg 解码为与源一致的声道数、采样率的 float32 交织样本。
+
+    返回 (decoded, error_code, detail)；成功时 error_code 为 None。
+    """
     try:
         info = analyzer.probe_media(path)
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001
+        return None, "probe", str(exc) or exc.__class__.__name__
+    try:
+        ffmpeg = analyzer.ffmpeg_path()
+    except Exception as exc:  # noqa: BLE001
+        return None, "ffmpeg", str(exc) or exc.__class__.__name__
     cmd = [
-        analyzer.ffmpeg_path(), "-v", "error", "-nostdin",
+        ffmpeg, "-v", "error", "-nostdin",
         "-i", str(path), "-map", "0:a:0", "-f", "f32le", "-",
     ]
     try:
         cp = subprocess.run(cmd, capture_output=True,
                             creationflags=analyzer._no_window_flag())
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, "ffmpeg", str(exc) or exc.__class__.__name__
     if cp.returncode != 0 or not cp.stdout:
-        return None
+        err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
+        if len(err) > 400:
+            err = err[-400:]
+        detail = err or f"ffmpeg exit code {cp.returncode}"
+        return None, "decode", detail
     raw = np.frombuffer(cp.stdout, dtype="<f4")
     channels = max(1, int(info.channels))
     frames = raw.size // channels
     if frames <= 0:
-        return None
-    return raw[:frames * channels], int(info.sample_rate), channels
+        return None, "empty", ""
+    return (raw[:frames * channels], int(info.sample_rate), channels), None, ""
+
+
+def _decode_audio(path: Path) -> tuple[np.ndarray, int, int] | None:
+    """用 ffmpeg 解码为与源一致的声道数、采样率的 float32 交织样本。"""
+    decoded, _code, _detail = _decode_audio_detailed(path)
+    return decoded
 
 
 # ---------------------------------------------------------------------------
@@ -137,17 +156,8 @@ def _round_tempo(tempo: np.float32) -> int:
     return int(round(float(tempo)))
 
 
-def analyze_bpm(path: Path) -> list[tuple[int, int]] | None:
-    """分析音频 BPM，返回按 count 降序的 top 5 (tempo, count)。
-
-    文件不存在或解码失败返回 None；无法得出结果（如音频过短）返回 []。
-    """
-    path = Path(path)
-    if not path.is_file():
-        return None
-    decoded = _decode_audio(path)
-    if decoded is None:
-        return None
+def _analyze_decoded(decoded: tuple[np.ndarray, int, int]) -> list[tuple[int, int]]:
+    """对已解码的 (raw, sample_rate, channels) 执行 BPM 分组统计。"""
     raw, sample_rate, channels = decoded
     frames_total = raw.size // channels
     n_seq = frames_total * channels
@@ -216,3 +226,37 @@ def analyze_bpm(path: Path) -> list[tuple[int, int]] | None:
 
     groups = sorted(counts.items(), key=lambda kv: -kv[1])[:5]
     return [(int(tempo), int(count)) for tempo, count in groups]
+
+
+def analyze_bpm(path: Path) -> list[tuple[int, int]] | None:
+    """分析音频 BPM，返回按 count 降序的 top 5 (tempo, count)。
+
+    文件不存在或解码失败返回 None；无法得出结果（如音频过短）返回 []。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    decoded = _decode_audio(path)
+    if decoded is None:
+        return None
+    return _analyze_decoded(decoded)
+
+
+def analyze_bpm_detailed(path: Path) -> tuple[list[tuple[int, int]] | None, str | None, str]:
+    """带失败原因的分析接口，供界面显示错误提示。
+
+    返回 (groups, error_code, detail)：
+    - 成功：groups 为非空列表，error_code / detail 为空；
+    - 无法得出分组：groups 为 []，error_code 为 "too_short"；
+    - 失败：groups 为 None，error_code 标明失败类型，detail 为技术细节。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None, "missing", ""
+    decoded, code, detail = _decode_audio_detailed(path)
+    if decoded is None:
+        return None, code or "decode", detail
+    groups = _analyze_decoded(decoded)
+    if not groups:
+        return [], "too_short", ""
+    return groups, None, ""
