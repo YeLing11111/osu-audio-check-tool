@@ -50,6 +50,13 @@ def _info(path: str, *, codec="mp3", container="mp3", sr=48000, lossless=False, 
     )
 
 
+def _spec(verdict, cutoff=24.0):
+    return analyzer.SpectrumResult(
+        cutoff_khz=cutoff, verdict=verdict, summary="",
+        freq_hz=[], level_db=[], analyzed_seconds=0.0,
+    )
+
+
 def test_rule_localization_formats_and_matches_chinese_defaults():
     mp3 = _info("X:/a.mp3")
     ogg = _info("X:/a.ogg", codec="vorbis", container="ogg", sr=44100, kbps=160.0)
@@ -80,10 +87,12 @@ def test_rule_localization_formats_and_matches_chinese_defaults():
         compliance._check_bitrate_min(mp3, None), compliance._check_bitrate_min(low, prov_lossless),
         compliance._check_bitrate_min(low, prov_low_ok), compliance._check_bitrate_min(low, prov_up_br),
         compliance._check_bitrate_min(low, {"source": prov_low_ok["source"], "conversion": {}}),
-        compliance._check_no_up_encoding(mp3, None), compliance._check_no_up_encoding(up_sr, prov_lossless),
-        compliance._check_no_up_encoding(high_lossy, prov_up_br),
-        compliance._check_no_up_encoding(ogg, prov_lossless),
-        compliance._check_no_up_encoding(ogg, prov_low_ok),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.STANDARD_RATE)),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.NO_EVIDENCE, 30.5)),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.SUSPECTED_44_OR_LOWER, 22.0)),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.SUSPECTED_48, 24.5)),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.UNCERTAIN, 26.0)),
+        compliance._check_no_up_encoding(_spec(analyzer.UpsampleVerdict.UNCERTAIN, None)),
     ]
     assert {r.code for r in rules} == set(i18n.RULE_TEXT)
 

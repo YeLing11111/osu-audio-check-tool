@@ -8,7 +8,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional, Sequence
 
-from analyzer import MediaInfo, probe_media, round_half_up, sha256_file
+from analyzer import (
+    MediaInfo, SpectrumResult,
+    UpsampleVerdict, analyze_upsampling,
+    probe_media, round_half_up, sha256_file,
+)
 
 BITRATE_MAX = {"mp3": 192, "ogg_vorbis": 208}
 BITRATE_MIN = 128
@@ -124,7 +128,7 @@ def format_kind(info: MediaInfo) -> Optional[str]:
 # 检查
 # ---------------------------------------------------------------------------
 
-def check_file(path: Path) -> ComplianceReport:
+def check_file(path: Path, spec: Optional[SpectrumResult] = None) -> ComplianceReport:
     info = probe_media(path)
 
     raw = load_provenance(path)
@@ -136,12 +140,18 @@ def check_file(path: Path) -> ComplianceReport:
             provenance_used = True
             prov = raw
 
+    if spec is None:
+        try:
+            spec = analyze_upsampling(path, info)
+        except Exception:  # noqa: BLE001
+            spec = None
+
     rules: list[RuleResult] = [
         _check_format(info),
         _check_bitrate_max(info),
         _check_sample_rate_max(info),
         _check_bitrate_min(info, prov),
-        _check_no_up_encoding(info, prov),
+        _check_no_up_encoding(spec),
     ]
     return ComplianceReport(
         path=path,
@@ -236,36 +246,45 @@ def _check_bitrate_min(info: MediaInfo, prov: Optional[dict]) -> RuleResult:
                       code="bitrate_min_unknown_unconfirmed", params={"floor": BITRATE_MIN})
 
 
-def _check_no_up_encoding(info: MediaInfo, prov: Optional[dict]) -> RuleResult:
-    if prov is None:
+def _check_no_up_encoding(spec: Optional[SpectrumResult]) -> RuleResult:
+    """依据升频检查结论判定，不使用来源记录。"""
+    if spec is None:
         return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.UNKNOWN,
-                          "没有有效来源记录，成品本身无法证明是否由较低码率或采样率转码而来；"
-                          "请使用本工具转换以生成来源记录", code="no_up_unknown_no_record")
+                          "升频检查：无法完成分析（音频过短、近乎静音或无法解码），"
+                          "无法判断是否升频",
+                          code="no_up_unknown_unanalyzable")
 
-    src = prov["source"]
-    src_sr = int(src.get("sample_rate", 0))
-    src_lossless = bool(src.get("lossless", False))
-    src_avg_int = round_half_up(float(src.get("avg_bitrate_kbps", 0)))
-    out_sr = info.sample_rate
-    out_avg_int = info.avg_bitrate_kbps_int
+    cutoff = spec.cutoff_khz
+    verdict = spec.verdict
 
-    if out_sr > src_sr:
+    if verdict is UpsampleVerdict.STANDARD_RATE:
+        return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.PASS,
+                          "升频检查：标准采样率（≤48 kHz），不涉及采样率升频",
+                          code="no_up_pass_standard")
+    if verdict is UpsampleVerdict.NO_EVIDENCE:
+        params = {"cutoff": cutoff if cutoff is not None else 0.0}
+        return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.PASS,
+                          f"升频检查：未发现明显升频迹象（实测带宽约 {params['cutoff']:.1f} kHz）",
+                          code="no_up_pass_no_evidence", params=params)
+    if verdict is UpsampleVerdict.SUSPECTED_44_OR_LOWER:
+        params = {"cutoff": cutoff if cutoff is not None else 0.0}
         return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.FAIL,
-                          f"输出采样率 {out_sr} Hz 高于来源 {src_sr} Hz（上采样）",
-                          code="no_up_fail_sample_rate",
-                          params={"out_sr": out_sr, "src_sr": src_sr})
-
-    if (not src_lossless) and out_avg_int > src_avg_int:
+                          f"升频检查：高度疑似由 44.1 kHz 或更低规格升频"
+                          f"（实测带宽约 {params['cutoff']:.1f} kHz）",
+                          code="no_up_fail_suspect44", params=params)
+    if verdict is UpsampleVerdict.SUSPECTED_48:
+        params = {"cutoff": cutoff if cutoff is not None else 0.0}
         return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.FAIL,
-                          f"输出码率 {out_avg_int} kbps 高于有损来源 {src_avg_int} kbps（向上编码）",
-                          code="no_up_fail_bitrate",
-                          params={"out_avg": out_avg_int, "src_avg": src_avg_int})
+                          f"升频检查：疑似由 48 kHz 来源升频"
+                          f"（实测带宽约 {params['cutoff']:.1f} kHz）",
+                          code="no_up_fail_suspect48", params=params)
 
-    src_desc = "无损" if src_lossless else f"{src_avg_int} kbps"
-    return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.PASS,
-                      f"来源 {src_sr} Hz / {src_desc} → 输出 {out_sr} Hz / "
-                      f"{info.avg_bitrate_kbps:.1f} kbps（有来源记录）",
-                      code="no_up_pass",
-                      params={"src_sr": src_sr, "src_lossless": src_lossless,
-                              "src_avg": src_avg_int, "out_sr": out_sr,
-                              "out_avg": info.avg_bitrate_kbps})
+    # UNCERTAIN：有实测带宽说明是带宽介于中间，否则说明分析未能完成
+    if cutoff is None:
+        return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.UNKNOWN,
+                          "升频检查：无法完成分析（音频过短、近乎静音或无法解码），"
+                          "无法判断是否升频",
+                          code="no_up_unknown_unanalyzable")
+    return RuleResult(RuleId.NO_UP_ENCODING, RuleStatus.UNKNOWN,
+                      f"升频检查：无法确定是否存在升频（实测带宽约 {cutoff:.1f} kHz）",
+                      code="no_up_unknown_uncertain", params={"cutoff": cutoff})

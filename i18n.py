@@ -792,34 +792,41 @@ RULE_TEXT: dict[str, dict[str, tuple[str, str]]] = {
         "zh-TW": ("來源低於 {floor} kbps，但尚未確認它是最高可用來源", ""),
         "ru": ("Источник ниже {floor} kbps, но не подтверждено, что это лучший доступный источник", ""),
     },
-    "no_up_unknown_no_record": {
-        "zh-CN": ("没有有效来源记录，成品本身无法证明是否由较低码率或采样率转码而来；"
-                  "请使用本工具转换以生成来源记录", ""),
-        "en": ("No valid provenance record; the output alone cannot prove whether it was transcoded from a "
-               "lower bitrate or sample rate. Use this tool to convert the file so a provenance record is generated", ""),
-        "zh-TW": ("沒有有效來源記錄，成品本身無法證明是否由較低位元率或取樣率轉檔而來；"
-                  "請使用本工具轉換以產生來源記錄", ""),
-        "ru": ("Нет действительной записи об источнике; по самому файлу нельзя доказать, что он не перекодирован "
-               "с более низкого битрейта или частоты дискретизации. Используйте конвертацию в этом инструменте, "
-               "чтобы создать запись об источнике", ""),
+    "no_up_pass_standard": {
+        "zh-CN": ("升频检查：标准采样率（≤48 kHz），不涉及采样率升频", ""),
+        "en": ("Upsample check: standard sample rate (≤48 kHz); no sample-rate upsampling involved", ""),
+        "zh-TW": ("升頻檢查：標準取樣率（≤48 kHz），不涉及取樣率升頻", ""),
+        "ru": ("Проверка апскейлинга: стандартная частота дискретизации (≤48 kHz), апскейлинг не затрагивается", ""),
     },
-    "no_up_fail_sample_rate": {
-        "zh-CN": ("输出采样率 {out_sr} Hz 高于来源 {src_sr} Hz（上采样）", ""),
-        "en": ("Output sample rate {out_sr} Hz is higher than the source {src_sr} Hz (upsampling)", ""),
-        "zh-TW": ("輸出取樣率 {out_sr} Hz 高於來源 {src_sr} Hz（上取樣）", ""),
-        "ru": ("Частота дискретизации вывода {out_sr} Hz выше, чем у источника {src_sr} Hz (апскейлинг)", ""),
+    "no_up_pass_no_evidence": {
+        "zh-CN": ("升频检查：未发现明显升频迹象（实测带宽约 {cutoff:.1f} kHz）", ""),
+        "en": ("Upsample check: no obvious signs of upsampling (measured bandwidth about {cutoff:.1f} kHz)", ""),
+        "zh-TW": ("升頻檢查：未發現明顯升頻跡象（實測頻寬約 {cutoff:.1f} kHz）", ""),
+        "ru": ("Проверка апскейлинга: явных признаков апскейлинга не обнаружено (измеренная полоса около {cutoff:.1f} kHz)", ""),
     },
-    "no_up_fail_bitrate": {
-        "zh-CN": ("输出码率 {out_avg} kbps 高于有损来源 {src_avg} kbps（向上编码）", ""),
-        "en": ("Output bitrate {out_avg} kbps is higher than the lossy source {src_avg} kbps (up-encoding)", ""),
-        "zh-TW": ("輸出位元率 {out_avg} kbps 高於有損來源 {src_avg} kbps（向上編碼）", ""),
-        "ru": ("Битрейт вывода {out_avg} kbps выше, чем у источника с потерями {src_avg} kbps (апконверсия)", ""),
+    "no_up_fail_suspect44": {
+        "zh-CN": ("升频检查：高度疑似由 44.1 kHz 或更低规格升频（实测带宽约 {cutoff:.1f} kHz）", ""),
+        "en": ("Upsample check: highly likely upsampled from 44.1 kHz or lower (measured bandwidth about {cutoff:.1f} kHz)", ""),
+        "zh-TW": ("升頻檢查：高度疑似由 44.1 kHz 或更低規格升頻（實測頻寬約 {cutoff:.1f} kHz）", ""),
+        "ru": ("Проверка апскейлинга: с высокой вероятностью апскейлинг с 44.1 kHz или ниже (измеренная полоса около {cutoff:.1f} kHz)", ""),
     },
-    "no_up_pass": {
-        "zh-CN": ("来源 {src_sr} Hz / {src_desc} → 输出 {out_sr} Hz / {out_avg:.1f} kbps（有来源记录）", ""),
-        "en": ("Source {src_sr} Hz / {src_desc} → output {out_sr} Hz / {out_avg:.1f} kbps (provenance recorded)", ""),
-        "zh-TW": ("來源 {src_sr} Hz / {src_desc} → 輸出 {out_sr} Hz / {out_avg:.1f} kbps（有來源記錄）", ""),
-        "ru": ("Источник {src_sr} Hz / {src_desc} → вывод {out_sr} Hz / {out_avg:.1f} kbps (запись об источнике есть)", ""),
+    "no_up_fail_suspect48": {
+        "zh-CN": ("升频检查：疑似由 48 kHz 来源升频（实测带宽约 {cutoff:.1f} kHz）", ""),
+        "en": ("Upsample check: suspected upsampling from a 48 kHz source (measured bandwidth about {cutoff:.1f} kHz)", ""),
+        "zh-TW": ("升頻檢查：疑似由 48 kHz 來源升頻（實測頻寬約 {cutoff:.1f} kHz）", ""),
+        "ru": ("Проверка апскейлинга: подозрение на апскейлинг из источника 48 kHz (измеренная полоса около {cutoff:.1f} kHz)", ""),
+    },
+    "no_up_unknown_uncertain": {
+        "zh-CN": ("升频检查：无法确定是否存在升频（实测带宽约 {cutoff:.1f} kHz）", ""),
+        "en": ("Upsample check: unable to determine whether upsampling occurred (measured bandwidth about {cutoff:.1f} kHz)", ""),
+        "zh-TW": ("升頻檢查：無法確定是否升頻（實測頻寬約 {cutoff:.1f} kHz）", ""),
+        "ru": ("Проверка апскейлинга: не удалось определить наличие апскейлинга (измеренная полоса около {cutoff:.1f} kHz)", ""),
+    },
+    "no_up_unknown_unanalyzable": {
+        "zh-CN": ("升频检查：无法完成分析（音频过短、近乎静音或无法解码），无法判断是否升频", ""),
+        "en": ("Upsample check: analysis could not be completed (audio too short, near-silent, or could not be decoded); unable to determine whether upsampling occurred", ""),
+        "zh-TW": ("升頻檢查：無法完成分析（音訊過短、近乎靜音或無法解碼），無法判斷是否升頻", ""),
+        "ru": ("Проверка апскейлинга: анализ не выполнен (аудио слишком короткое, почти беззвучное или не декодируется); определить наличие апскейлинга невозможно", ""),
     },
 }
 
@@ -838,11 +845,6 @@ def localize_rule(lang: str, rule) -> tuple[str, str]:
         params["container"] = translate(lang, "unknown_word")
     if "ext" in params and not params["ext"]:
         params["ext"] = translate(lang, "none_ext_word")
-    if code == "no_up_pass":
-        if params.get("src_lossless"):
-            params["src_desc"] = translate(lang, "lossless_word")
-        else:
-            params["src_desc"] = f"{params.get('src_avg', 0)} kbps"
     try:
         return summary.format(**params), detail.format(**params)
     except (KeyError, IndexError, ValueError):

@@ -1252,7 +1252,7 @@ class App:
             try:
                 info = analyzer.probe_media(path)
                 spec = analyzer.analyze_upsampling(path, info)
-                report = compliance.check_file(path)
+                report = compliance.check_file(path, spec=spec)
                 self.post("check", iid, {
                     "info": info, "spec": spec, "report": report, "error": None,
                 })
