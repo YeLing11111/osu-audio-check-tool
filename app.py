@@ -27,6 +27,15 @@ import compliance
 import converter
 import i18n
 
+try:
+    from tkinterdnd2 import COPY as DND_COPY, DND_FILES, TkinterDnD
+    _HAS_DND = True
+except Exception:  # noqa: BLE001
+    DND_COPY = "copy"
+    DND_FILES = "DND_Files"
+    TkinterDnD = None
+    _HAS_DND = False
+
 AUDIO_EXTS = {
     ".mp3", ".ogg", ".oga", ".flac", ".wav", ".m4a", ".aac",
     ".opus", ".wma", ".aiff", ".aif", ".alac", ".ape", ".wv", ".tta", ".mka",
@@ -81,6 +90,7 @@ THEMES = {
         "accent_hover": "#1D4ED8",
         "accent_fg": "#FFFFFF",
         "selection": "#DBEAFE",
+        "drop_bg": "#E8F1FF",
         "success": "#16A34A",
         "warning": "#D97706",
         "danger": "#DC2626",
@@ -109,6 +119,7 @@ THEMES = {
         "accent_hover": "#6AA1FF",
         "accent_fg": "#FFFFFF",
         "selection": "#2A3F63",
+        "drop_bg": "#22344F",
         "success": "#3FB950",
         "warning": "#D29922",
         "danger": "#F85149",
@@ -186,6 +197,21 @@ def scan_folder(folder: Path) -> list[Path]:
             if p.suffix.lower() in AUDIO_EXTS:
                 out.append(p)
     return sorted(out)
+
+
+def collect_drop_paths(items) -> list[Path]:
+    """把拖放事件中的路径拆分为可加入列表的音频文件（文件夹会递归扫描）。"""
+    out: list[Path] = []
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_dir():
+            out.extend(scan_folder(p))
+        elif p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+            out.append(p)
+    return out
 
 
 def add_files_dialog(parent, title: str, filetypes) -> list[Path]:
@@ -342,6 +368,9 @@ class App:
         self._toast = None
         self._toast_after = None
         self._status_state: tuple[str, dict] = ("status_ready", {})
+        self._drop_active = False
+        self._drop_leave_job = None
+        self._dnd_ok = False
 
         self._build_header()
         self._build_toolbar()
@@ -401,6 +430,7 @@ class App:
         self.check_btn.configure(text=self.t("btn_check"))
         self.bpm_btn.configure(text=self.t("btn_bpm"))
         self.files_title_lbl.configure(text=self.t("files_title"))
+        self.files_hint_lbl.configure(text=self.t("files_drop_hint"))
         self._set_columns(self.files_tree, ("col_filename", "col_path", "col_status"))
         self.notebook.tab(self.ups_tab, text=self.t("tab_upsample"))
         self.notebook.tab(self.comp_tab, text=self.t("tab_compliance"))
@@ -484,12 +514,19 @@ class App:
         s.configure("TFrame", background=bg)
         s.configure("Card.TFrame", background=surface, bordercolor=border,
                     lightcolor=border, darkcolor=border)
+        s.configure("DropCard.TFrame", background=p["drop_bg"], bordercolor=p["accent"],
+                    lightcolor=p["accent"], darkcolor=p["accent"])
         s.configure("TLabel", background=bg, foreground=text)
         s.configure("Card.TLabel", background=surface, foreground=text)
         s.configure("Sub.TLabel", background=bg, foreground=muted)
         s.configure("CardSub.TLabel", background=surface, foreground=muted)
+        s.configure("DropCardSub.TLabel", background=p["drop_bg"], foreground=muted)
+        s.configure("DropHint.TLabel", background=p["drop_bg"], foreground=p["accent"],
+                    font=self.font_bold)
         s.configure("Title.TLabel", background=bg, foreground=text, font=self.font_title)
         s.configure("Section.TLabel", background=surface, foreground=text, font=self.font_section)
+        s.configure("DropSection.TLabel", background=p["drop_bg"], foreground=p["accent"],
+                    font=self.font_section)
         s.configure("CardHeading.TLabel", background=surface, foreground=muted, font=self.font_section)
 
         s.configure("TButton", padding=(12, 6), relief="solid", borderwidth=1,
@@ -530,6 +567,11 @@ class App:
         s.map("Treeview",
               background=[("selected", p["selection"])],
               foreground=[("selected", text)])
+        s.configure("DropTree.Treeview", background=p["drop_bg"], fieldbackground=p["drop_bg"],
+                    foreground=text, rowheight=32, borderwidth=0, font=self.font_base)
+        s.map("DropTree.Treeview",
+              background=[("selected", p["selection"])],
+              foreground=[("selected", text)])
         s.configure("Treeview.Heading", background=surface, foreground=muted,
                     font=self.font_section, relief="flat", borderwidth=0, padding=(8, 8))
         s.map("Treeview.Heading", background=[("active", alt)])
@@ -568,6 +610,9 @@ class App:
                     font=self.font_section)
 
         self._configure_tree_tags()
+        if self._drop_active:
+            for name in ("odd", "even", "st_checked", "st_failed"):
+                self.files_tree.tag_configure(name, background=p["drop_bg"])
         for w in (self.ups_detail, self.comp_detail, self.conv_detail):
             self._style_text(w)
         self.ups_canvas.configure(bg=p["chart_bg"],
@@ -699,16 +744,21 @@ class App:
     def _build_file_list(self):
         card = ttk.Frame(self.root, style="Card.TFrame", relief="solid", borderwidth=1)
         card.pack(fill="x", padx=12, pady=(0, 8))
+        self.files_card = card
 
         head = ttk.Frame(card, style="Card.TFrame", padding=(10, 8, 10, 4))
         head.pack(fill="x")
+        self.files_head = head
         self.files_title_lbl = ttk.Label(head, text=self.t("files_title"), style="Section.TLabel")
         self.files_title_lbl.pack(side="left")
         self.file_count_var = tk.StringVar(value=self.t("count_files", n=0, m=0))
-        ttk.Label(head, textvariable=self.file_count_var, style="CardSub.TLabel").pack(side="right")
+        self.files_count_lbl = ttk.Label(head, textvariable=self.file_count_var, style="CardSub.TLabel")
+        self.files_count_lbl.pack(side="right")
+        self.files_hint_lbl = ttk.Label(head, text=self.t("files_drop_hint"), style="DropHint.TLabel")
 
         body = ttk.Frame(card, style="Card.TFrame", padding=(10, 0, 10, 8))
         body.pack(fill="x")
+        self.files_body = body
         cols = ("col_filename", "col_path", "col_status")
         self.files_tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="extended", height=8)
         for c, w in zip(cols, (240, 520, 120)):
@@ -719,6 +769,95 @@ class App:
         self.files_tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.files_tree.bind("<<TreeviewSelect>>", self.on_file_select)
+        self.files_vsb = vsb
+
+        self._bind_file_drop()
+
+    # ------------------------------------------------------------------ 文件拖放
+    def _bind_file_drop(self):
+        """把文件列表区域注册为外部文件拖放目标（依赖 tkinterdnd2/tkdnd）。"""
+        self._dnd_ok = False
+        if not _HAS_DND or not getattr(self.root, "TkdndVersion", None):
+            return
+        targets = (
+            self.files_card, self.files_head, self.files_title_lbl,
+            self.files_count_lbl, self.files_hint_lbl,
+            self.files_body, self.files_tree, self.files_vsb,
+        )
+        for w in targets:
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                w.dnd_bind("<<DropPosition>>", self._on_drop_position)
+                w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+                w.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:  # noqa: BLE001
+                continue
+        self._dnd_ok = True
+
+    def _cancel_drop_leave(self):
+        if self._drop_leave_job is not None:
+            try:
+                self.root.after_cancel(self._drop_leave_job)
+            except tk.TclError:
+                pass
+            self._drop_leave_job = None
+
+    def _on_drop_enter(self, event):
+        self._cancel_drop_leave()
+        self._set_drop_highlight(True)
+        return getattr(event, "action", None) or DND_COPY
+
+    def _on_drop_position(self, event):
+        self._cancel_drop_leave()
+        self._set_drop_highlight(True)
+        return getattr(event, "action", None) or DND_COPY
+
+    def _on_drop_leave(self, _event):
+        if self._drop_leave_job is None:
+            # 在列表内子控件之间移动时也会触发 Leave，稍等再取消高亮避免闪烁
+            self._drop_leave_job = self.root.after(80, self._on_drop_leave_timeout)
+
+    def _on_drop_leave_timeout(self):
+        self._drop_leave_job = None
+        self._set_drop_highlight(False)
+
+    def _set_drop_highlight(self, active: bool):
+        if active == self._drop_active:
+            return
+        self._drop_active = active
+        frame_style = "DropCard.TFrame" if active else "Card.TFrame"
+        for w in (self.files_card, self.files_head, self.files_body):
+            w.configure(style=frame_style)
+        self.files_title_lbl.configure(style="DropSection.TLabel" if active else "Section.TLabel")
+        self.files_count_lbl.configure(style="DropCardSub.TLabel" if active else "CardSub.TLabel")
+        if active:
+            self.files_hint_lbl.pack(side="right", padx=(0, 10))
+            self.files_tree.configure(style="DropTree.Treeview")
+            for name in ("odd", "even", "st_checked", "st_failed"):
+                self.files_tree.tag_configure(name, background=self.p["drop_bg"])
+        else:
+            self.files_hint_lbl.pack_forget()
+            self.files_tree.configure(style="Treeview")
+            self._configure_tree_tags()
+
+    def _on_drop(self, event):
+        self._cancel_drop_leave()
+        self._set_drop_highlight(False)
+        try:
+            items = self.root.tk.splitlist(event.data)
+        except tk.TclError:
+            items = (event.data,)
+        paths = collect_drop_paths(items)
+        if not paths:
+            self.set_status("status_drop_none")
+            return DND_COPY
+        added = self._add_files(paths)
+        if added:
+            self.set_status("status_drop_added", n=added)
+        else:
+            self.set_status("status_drop_exists")
+        return DND_COPY
 
     # ------------------------------------------------------------------ 状态栏
     def _build_statusbar(self):
@@ -928,7 +1067,7 @@ class App:
         zebra = ("odd",) if n % 2 else ("even",)
         tree.insert("", "end", iid=iid, values=values, tags=tags or zebra)
 
-    def _add_files(self, paths: list[Path]):
+    def _add_files(self, paths: list[Path]) -> int:
         new = []
         for p in paths:
             iid = _safe_resolve(p)
@@ -937,12 +1076,13 @@ class App:
             self.files[iid] = p
             new.append((iid, p))
         if not new:
-            return
+            return 0
         for iid, p in new:
             self.file_status[iid] = "unchecked"
             self._insert_row(self.files_tree, iid, (p.name, str(p.parent), self.t("file_status_unchecked")))
         self._persist()
         self._refresh_counts()
+        return len(new)
 
     def _persist(self):
         save_files(list(self.files.values()))
@@ -1919,7 +2059,7 @@ class App:
 
 def main():
     _enable_dpi_awareness()
-    root = tk.Tk()
+    root = TkinterDnD.Tk() if _HAS_DND else tk.Tk()
     app = App(root)
     if not app.ffmpeg_ok:
         messagebox.showwarning(app.t("dlg_ffmpeg_title"), app.env_warning, parent=root)

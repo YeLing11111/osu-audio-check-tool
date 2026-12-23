@@ -15,7 +15,7 @@
 2. 按给定规则检查音频文件是否合规。
 3. 把本地音频自动转成**合规的 MP3 或 Ogg Vorbis**，输出目录可修改。
 
-技术栈：**Python 3.11+、Tkinter/ttk、NumPy、FFmpeg/ffprobe**。运行时第三方 Python 依赖只有 NumPy。不做插件系统、不做数据库、不做下载器、不做前后端分离。
+技术栈：**Python 3.11+、Tkinter/ttk、NumPy、tkinterdnd2、FFmpeg/ffprobe**。运行时第三方 Python 依赖为 NumPy 与 tkinterdnd2（外部文件拖放）。不做插件系统、不做数据库、不做下载器、不做前后端分离。
 
 目标源码结构（4 个源码文件 + 测试）。下文的 `audio-tool/` 表示项目根目录；如果工作区为空，直接以工作区根目录作为 `audio-tool/`，不必再套一层子目录：
 
@@ -62,7 +62,8 @@ audio-tool/
 |---|---|
 | Python | 3.11 及以上 |
 | 界面 | 标准库 `tkinter` + `ttk`（`ttk.Notebook`、`ttk.Treeview` 等） |
-| 数值计算 | `numpy`（唯一运行时 pip 依赖） |
+| 数值计算 | `numpy` |
+| 文件拖放 | `tkinterdnd2`（内置 tkdnd 库，支持从程序外部拖入文件；打包时由 PyInstaller hook 收集对应平台的 tkdnd 文件） |
 | 媒体工具 | 外部进程 `ffmpeg`、`ffprobe`，需要 `libmp3lame` 和 `libvorbis` 编码器 |
 | 测试 | `pytest`，仅开发依赖 |
 | 平台 | Windows 优先，代码尽量跨平台；路径一律用 `pathlib.Path` |
@@ -94,7 +95,7 @@ audio-tool/
   analyzer.py            # MediaInfo、平均码率测量、升频/频谱分析
   compliance.py          # RuleId/RuleStatus、check_file()、来源记录读取
   converter.py           # TargetFormat、convert_one()、编码策略、来源记录写入
-  requirements.txt       # numpy
+  requirements.txt       # numpy、tkinterdnd2
   tests/
     conftest.py          # 生成测试音频的 fixture，定位 ffmpeg 并跳过缺失环境
     test_analyzer.py
@@ -560,6 +561,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 - 只有顶部工具栏提供“添加音频”“添加音频文件夹”“刷新”“删除”“清空”“检查”。添加音频支持多选；添加音频文件夹**递归**扫描常见音频扩展名：`.mp3 .ogg .oga .flac .wav .m4a .aac .opus .wma .aiff .aif .alac .ape .wv .tta .mka`。按规范化绝对路径去重，保持加入顺序。
 - 选择文件对话框的过滤器包含上述音频扩展名及“所有文件”。
+- 支持从程序外部（如资源管理器）把音频文件或文件夹拖入“文件列表”区域：拖动经过该区域时，文件列表卡片、标题栏与表格背景变为强调色淡底、边框变为强调色，并显示“松开以添加音频”提示；拖出区域或松开后恢复原样式。松开时解析 Tcl 列表路径，文件夹按上述扩展名递归扫描，仅加入存在的音频文件（按规范化绝对路径去重）；无有效音频时状态栏提示“未找到可添加的音频文件”，全部重复时提示已在列表中。拖放能力缺失（未安装 tkinterdnd2 或 tkdnd 加载失败）时程序仍可正常使用按钮添加。
 - 在文件列表选中后点“检查”才运行升频检查与规则检查；检查在后台线程进行，不阻塞界面，状态栏显示“正在检查 2/5……”。文件列表“状态”列显示“未检查 / 已检查 / 检查失败”。
 - “删除”移除列表中选中的音频（**不删除磁盘文件**），弹窗确认后生效并保存；“刷新”重新扫描磁盘——移除已丢失/被删的音频，并后台重新探测仍存在的文件以更新源规格与提示。
 - 选中文件后会在后台预检（探测 + 频谱分析）以填充转换页的源规格与质量提示。
@@ -568,7 +570,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 ### 9.0 视觉与主题
 
-界面基于内置 `ttk` 的 `clam` 主题自绘配色，不引入第三方 UI 依赖；支持**浅色 / 深色**一键切换（状态栏右侧“深色模式 / 浅色模式”按钮），初始主题跟随系统应用模式，切换不持久化。两套配色由 `app.py` 中的 `THEMES` 字典集中定义，控件与频谱图只引用语义色名（页面底 / 卡片 / 边框 / 正文 / 次要 / 强调色 / 成功 / 待确认 / 不合规 / 图表各色）。
+界面基于内置 `ttk` 的 `clam` 主题自绘配色（文件拖放使用 `tkinterdnd2`）；支持**浅色 / 深色**一键切换（状态栏右侧“深色模式 / 浅色模式”按钮），初始主题跟随系统应用模式，切换不持久化。两套配色由 `app.py` 中的 `THEMES` 字典集中定义，控件与频谱图只引用语义色名（页面底 / 卡片 / 边框 / 正文 / 次要 / 强调色 / 成功 / 待确认 / 不合规 / 图表各色）。
 
 视觉要点：
 
@@ -731,6 +733,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 - 启动有/无 FFmpeg 两种环境：缺工具时提示明确，不崩溃。
 - 三个页签各自添加文件/文件夹、清空、选择行看详情正常；长文件批量分析时窗口可移动、不卡死。
+- 从资源管理器拖入音频文件到文件列表：悬停时列表区域变色并显示松开提示，移出恢复；松开后文件加入列表并去重，非音频/文件夹内音频的过滤符合 9 节说明；拖放后按钮添加与检查功能不受影响。
 - 升频页对 96 kHz 样本显示频谱与合理结论，对 44.1 kHz 样本显示“标准采样率”。
 - 规则检查页能区分“合规 / 不合规 / 待确认”，详情包含 5 条依据。
 - 转换页：输出框留空时输出到各源文件旁 `converted/`；改成自定义目录后全部输出到该目录；`浏览` 和 `打开` 均可用。
@@ -741,7 +744,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 ## 12. 建议实现顺序
 
-1. 建项目骨架与 `requirements.txt`（`numpy`）；实现 FFmpeg 定位与编码器检查。
+1. 建项目骨架与 `requirements.txt`（`numpy`、`tkinterdnd2`）；实现 FFmpeg 定位与编码器检查。
 2. 实现 `analyzer.py`：`probe_media`、`measure_avg_bitrate_kbps`、`sha256_file` 及对应测试。
 3. 实现频谱解码、STFT、截止频率和升频判定及对应测试。
 4. 实现来源记录读写、`compliance.py` 五条规则与总判定及对应测试。

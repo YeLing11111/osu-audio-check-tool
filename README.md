@@ -9,6 +9,7 @@
 - **升频检查**：通过频谱分析找出有效带宽截止点，提示是否疑似由 44.1 kHz 或 48 kHz 升频而来，并绘制频谱图。
 - **RC 合规检查**：逐项检查 5 条规则并给出总结论（合规 / 不合规 / 待确认）及依据。
 - **音频转换**：转换为 MP3 或 Ogg Vorbis，自动选择规则允许范围内尽可能高的质量；转换后自动复测，只有通过全部规则的成品才会放入输出目录，原始文件不会被修改或覆盖。
+- **拖放添加**：支持把音频文件（或包含音频的文件夹）从资源管理器直接拖入“文件列表”区域；拖动经过时列表区域的背景与边框会变色并显示“松开以添加音频”提示，松开即加入列表，非音频文件会被忽略。
 - **BPM 检测**：内置的纯 Python 版 BPM 检测（移植自 [TimingAnalyz](https://github.com/Coosu/TimingAnalyz) 的 C# 算法，不调用外部 exe），保留 top 5 分组（tempo + count）输出；在第四个“BPM 检测”页签中，通过页签右上角的“BPM 检测”按钮手动触发，分析期间分组列显示“分析中… / Analyzing...”，完成后显示结果并高亮 samples 数最高的分组；每行第三列提供“详情”按钮，点击后弹出 offset 列表，第一条为起始 BPM（`0` + 初始 BPM），之后按时间顺序列出每个 BPM 变化点的 offset（整数毫秒，不含单位）与对应 BPM；分析出错时会在窗口右下角弹出提示框说明原因。
 - **来源记录**：本工具转出的文件会附带 `<文件名>.provenance.json`（含 SHA-256、源规格、转换参数），用于低码率兜底规则判定。
 - **多语言界面**：简体中文 / 繁體中文 / English / Русский，可在窗口右上角切换。
@@ -36,7 +37,7 @@
 4. 点击“安装”，完成后可勾选“立即运行 OsuAudioCheck”。
 5. 以后双击桌面快捷方式，或从开始菜单启动 **OsuAudioCheck** 即可。
 
-安装包已内置 Python 运行时、numpy、`ffmpeg.exe`、`ffprobe.exe` 与图标资源，目标电脑无需安装 Python、FFmpeg，也无需配置 `PATH`。
+安装包已内置 Python 运行时、numpy、tkinterdnd2（含 tkdnd 拖放库）、`ffmpeg.exe`、`ffprobe.exe` 与图标资源，目标电脑无需安装 Python、FFmpeg，也无需配置 `PATH`。
 
 - **静默安装 / 指定目录（可选）**：
 
@@ -98,7 +99,7 @@ dist\
 ## 环境要求
 
 - Python 3.11 及以上（Windows 建议使用 python.org 安装包，自带 Tkinter）
-- [NumPy](https://numpy.org/)（唯一的运行时 pip 依赖）
+- [NumPy](https://numpy.org/) 与 [tkinterdnd2](https://pypi.org/project/tkinterdnd2/)（拖放支持，`pip install -r requirements.txt` 会一并安装）
 - FFmpeg / ffprobe，且包含 `libmp3lame` 与 `libvorbis` 编码器
 
 ### FFmpeg 定位顺序
@@ -126,7 +127,7 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
 
 顶部工具栏下方是一份共享文件列表，四个页签展示同一批选中文件的结果：
 
-1. **添加音频**：点击“添加音频”多选文件，或“添加音频文件夹”递归扫描常见音频格式。支持 `.mp3 .ogg .oga .flac .wav .m4a .aac .opus .wma .aiff .aif .alac .ape .wv .tta .mka`。
+1. **添加音频**：点击“添加音频”多选文件、“添加音频文件夹”递归扫描，或把音频文件/文件夹从程序外部拖入“文件列表”区域（拖动悬停时区域会变色并显示松开提示，松开后加入列表）。支持 `.mp3 .ogg .oga .flac .wav .m4a .aac .opus .wma .aiff .aif .alac .ape .wv .tta .mka`。
 2. **检查**：在文件列表中选中文件后点击“检查”，运行升频检查与规则检查。
    - **升频检查** 页签：查看声明规格、实测带宽、判定结论和频谱图。
    - **RC检查** 页签：查看 5 条规则明细与总结论。
