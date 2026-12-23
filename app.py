@@ -847,19 +847,19 @@ class App:
         bar.pack(side="top", fill="x", pady=(0, 8))
         self.bpm_btn = ttk.Button(bar, text=self.t("btn_bpm"), style="Accent.TButton",
                                   command=self.on_bpm_check)
-        self.bpm_btn.pack(side="left")
+        self.bpm_btn.pack(side="right")
 
-        # 表头
+        # 表头（“文件”“分组”居中）
         head = ttk.Frame(frame, style="Card.TFrame", padding=(10, 6))
         head.pack(side="top", fill="x")
         head.columnconfigure(0, minsize=220)
         head.columnconfigure(1, weight=1)
         self.bpm_file_head = ttk.Label(head, text=self.t("col_bpm_file"),
-                                       style="CardHeading.TLabel", anchor="w")
-        self.bpm_file_head.grid(row=0, column=0, sticky="w", padx=(0, 12))
+                                       style="CardHeading.TLabel", anchor="center")
+        self.bpm_file_head.grid(row=0, column=0, sticky="ew")
         self.bpm_groups_head = ttk.Label(head, text=self.t("col_bpm_groups"),
-                                         style="CardHeading.TLabel", anchor="w")
-        self.bpm_groups_head.grid(row=0, column=1, sticky="w")
+                                         style="CardHeading.TLabel", anchor="center")
+        self.bpm_groups_head.grid(row=0, column=1, sticky="ew")
 
         # 结果区：用 Canvas + Frame 支持对单个 BPM 分组（样本数最高者）做局部高亮
         body = ttk.Frame(frame, style="Card.TFrame")
@@ -1339,12 +1339,12 @@ class App:
             self._bind_bpm_wheel(row)
 
             name_lbl = tk.Label(row, text=path.name, bg=row_bg, fg=p["text"],
-                                font=self.font_base, anchor="w")
-            name_lbl.grid(row=0, column=0, sticky="w", padx=(0, 12))
+                                font=self.font_base, anchor="center")
+            name_lbl.grid(row=0, column=0, sticky="ew")
             self._bind_bpm_wheel(name_lbl)
 
             gc = tk.Frame(row, bg=row_bg)
-            gc.grid(row=0, column=1, sticky="w")
+            gc.grid(row=0, column=1)
             self._bind_bpm_wheel(gc)
             if groups is None:
                 self._bpm_cell_label(gc, self.t("bpm_error"), row_bg, p["danger"], self.font_base)
