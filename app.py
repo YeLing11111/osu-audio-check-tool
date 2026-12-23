@@ -335,7 +335,10 @@ class App:
         self.comp_state: dict[str, str] = {}   # iid -> pending / done / error
         self.conv_rows: dict[str, dict] = {}   # iid -> {state, message}
         self.bpm_rows: dict[str, list[tuple[int, int]] | None] = {}  # iid -> (tempo, count) 列表，None 表示分析失败
+        self.bpm_offsets: dict[str, list[tuple[int, int]]] = {}  # iid -> [(offset_ms, bpm), ...]
         self.bpm_pending: set[str] = set()      # 正在分析 BPM 的 iid
+        self._bpm_offset_dlg = None
+        self._bpm_offset_dlg_iid: str | None = None
         self._toast = None
         self._toast_after = None
         self._status_state: tuple[str, dict] = ("status_ready", {})
@@ -410,6 +413,7 @@ class App:
                                            "col_result", "col_output"))
         self.bpm_file_head.configure(text=self.t("col_bpm_file"))
         self.bpm_groups_head.configure(text=self.t("col_bpm_groups"))
+        self.bpm_detail_head.configure(text=self.t("col_bpm_offset_detail"))
         self.spec_lbl.configure(text=self.t("spectrum_title"))
         self.out_settings_card.configure(text=self.t("settings_title"))
         self.out_label.configure(text=self.t("out_label"))
@@ -449,6 +453,7 @@ class App:
         self.on_ups_select()
         self.on_comp_select()
         self.on_conv_select()
+        self._refresh_bpm_offset_dialog()
 
     def _set_columns(self, tree: ttk.Treeview, keys) -> None:
         for col, key in zip(tree["columns"], keys):
@@ -505,6 +510,13 @@ class App:
         s.map("Subtle.TButton",
               background=[("active", alt), ("pressed", alt)],
               foreground=[("active", text), ("disabled", p["disabled"])])
+        s.configure("Small.TButton", padding=(10, 3), relief="solid", borderwidth=1,
+                    background=surface, foreground=text, bordercolor=border,
+                    font=self.font_base)
+        s.map("Small.TButton",
+              background=[("active", alt), ("pressed", alt), ("disabled", surface)],
+              foreground=[("disabled", p["disabled"])],
+              bordercolor=[("active", p["accent"]), ("disabled", border)])
 
         s.configure("TNotebook", background=bg, borderwidth=0, tabmargins=(12, 0, 0, 0))
         s.configure("TNotebook.Tab", padding=(18, 9), font=self.font_base,
@@ -565,6 +577,7 @@ class App:
         self._update_env_indicator()
         self._refresh_theme_button()
         self._refresh_counts()
+        self._refresh_bpm_offset_dialog()
 
     def _configure_tree_tags(self):
         p = self.p
@@ -864,17 +877,21 @@ class App:
                                   command=self.on_bpm_check)
         self.bpm_btn.pack(side="right")
 
-        # 表头（“文件”“分组”居中）
+        # 表头（“文件”“分组”“offset详情”居中）
         head = ttk.Frame(frame, style="Card.TFrame", padding=(10, 6))
         head.pack(side="top", fill="x")
         head.columnconfigure(0, minsize=220)
         head.columnconfigure(1, weight=1)
+        head.columnconfigure(2, minsize=120)
         self.bpm_file_head = ttk.Label(head, text=self.t("col_bpm_file"),
                                        style="CardHeading.TLabel", anchor="center")
         self.bpm_file_head.grid(row=0, column=0, sticky="ew")
         self.bpm_groups_head = ttk.Label(head, text=self.t("col_bpm_groups"),
                                          style="CardHeading.TLabel", anchor="center")
         self.bpm_groups_head.grid(row=0, column=1, sticky="ew")
+        self.bpm_detail_head = ttk.Label(head, text=self.t("col_bpm_offset_detail"),
+                                         style="CardHeading.TLabel", anchor="center")
+        self.bpm_detail_head.grid(row=0, column=2, sticky="ew")
 
         # 结果区：用 Canvas + Frame 支持对单个 BPM 分组（样本数最高者）做局部高亮
         body = ttk.Frame(frame, style="Card.TFrame")
@@ -933,9 +950,12 @@ class App:
         self.ups_state.pop(iid, None)
         self.comp_state.pop(iid, None)
         self.conv_rows.pop(iid, None)
-        had_bpm = iid in self.bpm_rows or iid in self.bpm_pending
+        had_bpm = iid in self.bpm_rows or iid in self.bpm_pending or iid in self.bpm_offsets
         self.bpm_rows.pop(iid, None)
         self.bpm_pending.discard(iid)
+        self.bpm_offsets.pop(iid, None)
+        if self._bpm_offset_dlg_iid == iid:
+            self._close_bpm_offsets_dialog()
         for tree in (self.ups_tree, self.comp_tree, self.conv_tree):
             if tree.exists(iid):
                 tree.delete(iid)
@@ -1140,7 +1160,9 @@ class App:
         self.conv_rows.clear()
         self._set_text(self.conv_detail, "")
         self.bpm_rows.clear()
+        self.bpm_offsets.clear()
         self.bpm_pending.clear()
+        self._close_bpm_offsets_dialog()
         self._render_bpm_view()
 
     # ------------------------------------------------------------------ 选中变化
@@ -1281,7 +1303,10 @@ class App:
             self.bpm_rows.setdefault(iid, [])
             if iid not in self.bpm_pending:
                 self.bpm_pending.add(iid)
+                self.bpm_offsets.pop(iid, None)
                 start.append(iid)
+        if self._bpm_offset_dlg_iid in start:
+            self._close_bpm_offsets_dialog()
         self._render_bpm_view()
         for iid in start:
             threading.Thread(target=self._bpm_worker, args=(iid,), daemon=True).start()
@@ -1290,12 +1315,12 @@ class App:
         if iid not in self.files:
             return
         try:
-            groups, code, detail = bpm.analyze_bpm_detailed(self.files[iid])
+            groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(self.files[iid])
         except Exception as exc:  # noqa: BLE001
-            self.post("bpm", iid, {"groups": None, "error_code": "unknown",
+            self.post("bpm", iid, {"groups": None, "offsets": [], "error_code": "unknown",
                                    "error_detail": str(exc)})
             return
-        self.post("bpm", iid, {"groups": groups, "error_code": code,
+        self.post("bpm", iid, {"groups": groups, "offsets": offsets, "error_code": code,
                                "error_detail": detail})
 
     def _bpm_error_text(self, code, detail: str = "") -> str:
@@ -1317,6 +1342,9 @@ class App:
         legacy_error = payload.get("error")
         if groups is None:
             self.bpm_rows[iid] = None
+            self.bpm_offsets.pop(iid, None)
+            if self._bpm_offset_dlg_iid == iid:
+                self._close_bpm_offsets_dialog()
             if code:
                 reason = self._bpm_error_text(code, detail)
             elif legacy_error:
@@ -1327,6 +1355,15 @@ class App:
             self._show_toast(self.t("bpm_error_title"), reason, "error")
             return
         self.bpm_rows[iid] = list(groups)
+        if groups:
+            offsets = payload.get("offsets")
+            if not offsets:
+                offsets = [(0, int(groups[0][0]))]
+            self.bpm_offsets[iid] = [(int(ms), int(tempo)) for ms, tempo in offsets]
+        else:
+            self.bpm_offsets.pop(iid, None)
+            if self._bpm_offset_dlg_iid == iid:
+                self._close_bpm_offsets_dialog()
         self._render_bpm_view()
         if not groups and code:
             self._show_toast(self.t("bpm_error_title"),
@@ -1435,6 +1472,7 @@ class App:
             row.pack(fill="x", anchor="w")
             row.columnconfigure(0, minsize=220)
             row.columnconfigure(1, weight=1)
+            row.columnconfigure(2, minsize=120)
             self._bind_bpm_wheel(row)
 
             name_lbl = tk.Label(row, text=path.name, bg=row_bg, fg=p["text"],
@@ -1464,8 +1502,110 @@ class App:
                         self._bind_bpm_wheel(lbl)
                     else:
                         self._bpm_cell_label(gc, text, row_bg, p["text"], self.font_base)
+
+            # 第三列：详情按钮；分析中 / 失败 / 无结果时禁用
+            can_detail = (bool(groups) and iid not in self.bpm_pending
+                          and bool(self.bpm_offsets.get(iid)))
+            detail_btn = ttk.Button(
+                row, text=self.t("btn_bpm_detail"), style="Small.TButton",
+                command=lambda iid=iid: self._open_bpm_offsets_dialog(iid))
+            if not can_detail:
+                detail_btn.state(["disabled"])
+            detail_btn.grid(row=0, column=2)
+            self._bind_bpm_wheel(detail_btn)
         self.bpm_canvas.update_idletasks()
         self.bpm_canvas.configure(scrollregion=self.bpm_canvas.bbox("all"))
+
+    # ------------------------------------------------------------------ BPM offset 弹窗
+    def _close_bpm_offsets_dialog(self):
+        dlg = self._bpm_offset_dlg
+        self._bpm_offset_dlg = None
+        self._bpm_offset_dlg_iid = None
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+
+    def _refresh_bpm_offset_dialog(self):
+        """语言或主题切换后按当前语言/配色重建已打开的 offset 弹窗。"""
+        dlg = self._bpm_offset_dlg
+        if dlg is None:
+            return
+        try:
+            alive = bool(dlg.winfo_exists())
+        except tk.TclError:
+            alive = False
+        if not alive:
+            self._bpm_offset_dlg = None
+            self._bpm_offset_dlg_iid = None
+            return
+        iid = self._bpm_offset_dlg_iid
+        if not iid or not self.bpm_offsets.get(iid) or iid not in self.files:
+            self._close_bpm_offsets_dialog()
+            return
+        self._open_bpm_offsets_dialog(iid)
+
+    def _open_bpm_offsets_dialog(self, iid: str):
+        """打开某条目的 BPM offset 列表弹窗：两列（offset 毫秒 / BPM），按 offset 升序。"""
+        path = self.files.get(iid)
+        offsets = self.bpm_offsets.get(iid)
+        if path is None or not offsets:
+            return
+        self._close_bpm_offsets_dialog()
+        p = self.p
+        dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
+        dlg.title(self.t("dlg_bpm_offset_title"))
+        dlg.configure(bg=p["surface"])
+        dlg.transient(self.root)
+        dlg.protocol("WM_DELETE_WINDOW", self._close_bpm_offsets_dialog)
+        dlg.bind("<Escape>", lambda _e: self._close_bpm_offsets_dialog())
+        dlg.columnconfigure(0, weight=1)
+        dlg.rowconfigure(1, weight=1)
+        dlg.minsize(340, 280)
+
+        title_lbl = ttk.Label(dlg, text=path.name, style="Card.TLabel",
+                              font=self.font_bold, anchor="center")
+        title_lbl.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+
+        table = ttk.Frame(dlg, style="Card.TFrame")
+        table.grid(row=1, column=0, sticky="nsew", padx=12)
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(table, columns=("offset", "bpm"), show="headings",
+                            selectmode="browse", height=12)
+        tree.heading("offset", text=self.t("col_bpm_offset"), anchor="center")
+        tree.heading("bpm", text=self.t("col_bpm_bpm"), anchor="center")
+        tree.column("offset", anchor="center", width=200, stretch=True)
+        tree.column("bpm", anchor="center", width=120, stretch=True)
+        sb = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        for offset_ms, tempo in sorted(offsets, key=lambda item: item[0]):
+            tree.insert("", "end", values=(str(int(offset_ms)), str(int(tempo))))
+
+        close_btn = ttk.Button(dlg, text=self.t("btn_close"), style="TButton",
+                               command=self._close_bpm_offsets_dialog)
+        close_btn.grid(row=2, column=0, sticky="e", padx=12, pady=(8, 12))
+
+        self._bpm_offset_dlg = dlg
+        self._bpm_offset_dlg_iid = iid
+        dlg.update_idletasks()
+        w = max(380, min(560, dlg.winfo_reqwidth() + 40))
+        h = max(320, min(560, dlg.winfo_reqheight()))
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        rw, rh = self.root.winfo_width(), self.root.winfo_height()
+        x = rx + (rw - w) // 2
+        y = ry + max(0, (rh - h) // 3)
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        dlg.deiconify()
+        dlg.lift()
+        dlg.focus_set()
 
     # ------------------------------------------------------------------ 升频结果选择
     def on_ups_select(self, _event=None):
@@ -1767,6 +1907,7 @@ class App:
 
     def on_close(self):
         self._hide_toast()
+        self._close_bpm_offsets_dialog()
         self.root.destroy()
 
 

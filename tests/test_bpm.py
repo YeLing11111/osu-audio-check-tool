@@ -140,3 +140,99 @@ def test_analyze_bpm_detailed_success(tmp_path, monkeypatch):
     groups, code, detail = bpm.analyze_bpm_detailed(f)
     assert groups is not None and groups[0][0] == 120
     assert code is None and detail == ""
+
+
+def _click_track_segments(segments, sample_rate=44100):
+    """按 (bpm, 秒数) 拼接多段点击音轨，用于验证 BPM 变化点检测。"""
+    parts = [_click_track(sample_rate, sec, bpm_value) for bpm_value, sec in segments]
+    return np.concatenate(parts)
+
+
+def test_analyze_bpm_with_offsets_constant_track(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track(seconds=24.0)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert groups is not None and groups[0][0] == 120
+    assert code is None and detail == ""
+    # 没有 BPM 变化时只记录起始 BPM
+    assert offsets == [(0, 120)]
+
+
+def test_analyze_bpm_with_offsets_detects_change(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track_segments([(120, 12.0), (150, 12.0)])
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert code is None and groups
+    assert offsets[0] == (0, 120)
+    assert len(offsets) == 2
+    offset_ms, tempo = offsets[1]
+    assert tempo == 150
+    assert isinstance(offset_ms, int)
+    # 变化点应落在 12s 附近的一个节拍内（毫秒级吸附）
+    assert 11500 <= offset_ms <= 12500
+    assert offsets[0][0] < offset_ms
+
+
+def test_analyze_bpm_with_offsets_multiple_changes(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track_segments([(120, 12.0), (150, 12.0), (100, 12.0)])
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert code is None and groups
+    assert offsets[0] == (0, 120)
+    assert [tempo for _ms, tempo in offsets[1:]] == [150, 100]
+    for offset_ms, _tempo in offsets:
+        assert isinstance(offset_ms, int) and offset_ms >= 0
+    # offset 必须严格递增且变化点分别落在 12s、24s 附近
+    assert offsets[0][0] < offsets[1][0] < offsets[2][0]
+    assert 11500 <= offsets[1][0] <= 13000
+    assert 23500 <= offsets[2][0] <= 25000
+
+
+def test_analyze_bpm_with_offsets_missing_and_decode_failure(tmp_path, monkeypatch):
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(Path("X:/nope.mp3"))
+    assert groups is None and offsets == [] and code == "missing" and detail == ""
+
+    f = _make_file(tmp_path)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: (None, "decode", "ffmpeg error"))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert groups is None and offsets == [] and code == "decode" and detail == "ffmpeg error"
+
+
+def test_analyze_bpm_with_offsets_short_audio(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = np.zeros(1000, dtype=np.float32)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert groups == [] and offsets == [] and code == "too_short" and detail == ""
+
+
+def test_analyze_bpm_with_offsets_short_track_has_start_only(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track(seconds=6.0)
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    groups, offsets, code, detail = bpm.analyze_bpm_with_offsets(f)
+    assert code is None and groups and groups[0][0] == 120
+    assert offsets and offsets[0] == (0, groups[0][0])
+    assert all(isinstance(ms, int) and isinstance(t, int) for ms, t in offsets)
+
+
+def test_analyze_bpm_with_offsets_is_ascending_and_plain_integers(tmp_path, monkeypatch):
+    f = _make_file(tmp_path)
+    raw = _click_track_segments([(100, 10.0), (140, 14.0)])
+    monkeypatch.setattr(bpm, "_decode_audio_detailed",
+                        lambda p: ((raw, 44100, 1), None, ""))
+    _groups, offsets, code, _detail = bpm.analyze_bpm_with_offsets(f)
+    assert code is None
+    assert offsets[0][0] == 0
+    for offset_ms, tempo in offsets:
+        assert type(offset_ms) is int and type(tempo) is int
+    assert all(offsets[i][0] < offsets[i + 1][0] for i in range(len(offsets) - 1))
