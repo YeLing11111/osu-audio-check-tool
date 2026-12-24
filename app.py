@@ -98,6 +98,20 @@ DL_ERROR_KEYS = {
 DL_ACTIVE_STATES = {"pending", "fetching", "downloading"}
 DL_DONE_STATES = {"done", "trial"}
 
+# 下载音质（顺序与网易云接口 level 对应，默认 Hi-Res）
+DL_LEVELS = (
+    ("standard", "dl_level_standard"),
+    ("higher", "dl_level_higher"),
+    ("exhigh", "dl_level_exhigh"),
+    ("lossless", "dl_level_lossless"),
+    ("hires", "dl_level_hires"),
+    ("jyeffect", "dl_level_jyeffect"),
+    ("sky", "dl_level_sky"),
+    ("jymaster", "dl_level_jymaster"),
+)
+DEFAULT_DL_LEVEL_INDEX = 4
+DL_LEVEL_LABEL_KEYS = {code: key for code, key in DL_LEVELS}
+
 # --------------------------------------------------------------------------- 主题
 THEMES = {
     "light": {
@@ -128,8 +142,9 @@ THEMES = {
         "cutoff_line": "#16A34A",
         "input_bg": "#FFFFFF",
         "disabled": "#9CA3AF",
-        "grad_start": "#2563EB",
-        "grad_end": "#7C3AED",
+        "grad_start": "#FADCE9",
+        "grad_end": "#F4A9C7",
+        "grad_fg": "#8A1C4A",
     },
     "dark": {
         "bg": "#16181D",
@@ -159,8 +174,9 @@ THEMES = {
         "cutoff_line": "#3FB950",
         "input_bg": "#262B36",
         "disabled": "#5B6372",
-        "grad_start": "#3B82F6",
-        "grad_end": "#8B5CF6",
+        "grad_start": "#F7C6DC",
+        "grad_end": "#F09CBE",
+        "grad_fg": "#6E1638",
     },
 }
 
@@ -382,6 +398,157 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _fmt_duration(seconds: float) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _reveal_in_explorer(path: Path) -> None:
+    """在系统文件管理器中显示文件（Windows 下选中该文件）。"""
+    path = Path(path)
+    if os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)])
+    else:
+        while not path.is_dir() and path.parent != path:
+            path = path.parent
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+class IconButton(tk.Canvas):
+    """轻量 Canvas 图标按钮（播放 / 暂停 / 重播），支持禁用、悬停与提示。"""
+
+    SIZE = 34
+
+    def __init__(self, parent, icon: str, command, tooltip: str = "",
+                 family: str = "Segoe UI"):
+        super().__init__(parent, width=self.SIZE, height=self.SIZE,
+                         highlightthickness=0, bd=0, cursor="hand2",
+                         takefocus=1)
+        self._icon = icon
+        self._command = command
+        self._tooltip_text = tooltip
+        self._family = family
+        self._theme = THEMES["light"]
+        self._enabled = True
+        self._hover = False
+        self._tip_after = None
+        self._tip_win = None
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<KeyPress-space>", lambda _e: self._invoke())
+        self.bind("<KeyPress-Return>", lambda _e: self._invoke())
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self._draw()
+
+    def set_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "")
+        self._draw()
+
+    def set_tooltip(self, text: str):
+        self._tooltip_text = text
+
+    def apply_theme(self, theme: dict):
+        self._theme = theme
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        p = self._theme
+        self.configure(bg=p["surface"])
+        size = self.SIZE
+        if not self._enabled:
+            border, fill, fg = p["border"], p["surface"], p["disabled"]
+        elif self._hover:
+            border, fill, fg = p["accent"], p["selection"], p["text"]
+        else:
+            border, fill, fg = p["border"], p["surface_alt"], p["text"]
+        self.create_oval(2, 2, size - 2, size - 2, fill=fill, outline=border, width=1)
+        if self._icon == "play":
+            self.create_polygon(13, 10, 13, 24, 25, 17, fill=fg, outline=fg)
+        elif self._icon == "pause":
+            self.create_rectangle(11, 10, 15, 24, fill=fg, outline="")
+            self.create_rectangle(19, 10, 23, 24, fill=fg, outline="")
+        elif self._icon == "replay":
+            self.create_arc(9, 9, 25, 25, start=45, extent=275, style="arc",
+                            outline=fg, width=2.4)
+            self.create_polygon(21, 7, 27, 12, 20, 13, fill=fg, outline=fg)
+
+    def _on_press(self, _event):
+        if self._enabled:
+            self.focus_set()
+
+    def _on_release(self, event):
+        if not self._enabled:
+            return
+        if 0 <= event.x <= self.SIZE and 0 <= event.y <= self.SIZE:
+            self._invoke()
+
+    def _invoke(self):
+        self._hide_tip()
+        if self._enabled:
+            self._command()
+
+    def _on_enter(self, _event):
+        self._hover = True
+        self._draw()
+        self._schedule_tip()
+
+    def _on_leave(self, _event):
+        self._hover = False
+        self._draw()
+        self._hide_tip()
+
+    def _schedule_tip(self):
+        if not self._tooltip_text:
+            return
+        self._tip_after = self.after(450, self._show_tip)
+
+    def _show_tip(self):
+        self._tip_after = None
+        if not self._tooltip_text or self._tip_win is not None:
+            return
+        try:
+            win = tk.Toplevel(self)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            tk.Label(win, text=self._tooltip_text, bg="#1E293B", fg="#FFFFFF",
+                     padx=7, pady=3, font=(self._family, 9)).pack()
+            win.update_idletasks()
+            x = self.winfo_rootx() + self.winfo_width() // 2 - win.winfo_reqwidth() // 2
+            y = self.winfo_rooty() + self.winfo_height() + 4
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self._tip_win = win
+        except tk.TclError:
+            self._tip_win = None
+
+    def _hide_tip(self):
+        if self._tip_after is not None:
+            try:
+                self.after_cancel(self._tip_after)
+            except tk.TclError:
+                pass
+            self._tip_after = None
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+
+    def _on_destroy(self, _event):
+        self._hide_tip()
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -453,9 +620,16 @@ class App:
         self._preview_token = 0
         self._preview_preparing_token: int | None = None
         self._preview_playing_token: int | None = None
-        self._preview_playing_iid: str | None = None
+        self._preview_iid: str | None = None
+        self._preview_wav: Path | None = None
+        self._preview_duration = 0.0
+        self._preview_offset = 0.0
+        self._preview_started_at = 0.0
+        self._preview_paused = False
         self._preview_after = None
         self._preview_state: tuple[str, dict] = ("dl_preview_idle", {})
+        self._dl_menu_iid: str | None = None
+        self._dl_info_token = 0
 
         self._build_header()
         self._build_statusbar()
@@ -588,10 +762,16 @@ class App:
         self.dl_open_folder_btn.configure(text=self.t("dl_open_folder"))
         self.dl_cookie_lbl.configure(text=self.t("dl_cookie_label"))
         self.dl_cookie_hint_lbl.configure(text=self.t("dl_cookie_hint"))
-        self.dl_quality_lbl.configure(text=self.t("dl_quality_hint"))
+        self.dl_quality_lbl.configure(text=self.t("dl_quality_select"))
+        self.dl_quality_hint_lbl.configure(text=self.t("dl_quality_hint"))
+        self._refresh_dl_level_options()
         self.dl_list_title_lbl.configure(text=self.t("dl_list_title"))
-        self.dl_preview_btn.configure(text=self.t("dl_preview"))
-        self.dl_stop_preview_btn.configure(text=self.t("dl_stop_preview"))
+        self.dl_play_btn.set_tooltip(self.t("dl_play"))
+        self.dl_pause_btn.set_tooltip(self.t("dl_pause"))
+        self.dl_replay_btn.set_tooltip(self.t("dl_replay"))
+        if hasattr(self, "dl_menu"):
+            self.dl_menu.entryconfigure(0, label=self.t("dl_menu_view_info"))
+            self.dl_menu.entryconfigure(1, label=self.t("dl_menu_open_explorer"))
         self._set_columns(self.dl_tree, (
             "dl_col_index", "dl_col_song", "dl_col_artist", "dl_col_status", "dl_col_progress",
         ))
@@ -603,6 +783,22 @@ class App:
         self._refresh_dl_preview_label()
         self._refresh_dl_preview_buttons()
         self._draw_download_tool_button()
+
+    def _refresh_dl_level_options(self):
+        if not hasattr(self, "dl_level_box"):
+            return
+        idx = self.dl_level_box.current()
+        if idx < 0:
+            idx = DEFAULT_DL_LEVEL_INDEX
+        values = [self.t(key) for _code, key in DL_LEVELS]
+        self.dl_level_box.configure(values=values)
+        self.dl_level_box.current(min(max(idx, 0), len(values) - 1))
+
+    def _selected_dl_level(self) -> str:
+        idx = self.dl_level_box.current() if hasattr(self, "dl_level_box") else DEFAULT_DL_LEVEL_INDEX
+        if idx < 0 or idx >= len(DL_LEVELS):
+            idx = DEFAULT_DL_LEVEL_INDEX
+        return DL_LEVELS[idx][0]
 
     def _set_columns(self, tree: ttk.Treeview, keys) -> None:
         for col, key in zip(tree["columns"], keys):
@@ -741,6 +937,11 @@ class App:
                                   highlightbackground=border, highlightthickness=1)
         self._style_bpm_view()
         self._draw_download_tool_button()
+        for btn in (getattr(self, "dl_play_btn", None),
+                    getattr(self, "dl_pause_btn", None),
+                    getattr(self, "dl_replay_btn", None)):
+            if btn is not None:
+                btn.apply_theme(p)
 
         self._update_env_indicator()
         self._refresh_theme_button()
@@ -885,7 +1086,7 @@ class App:
         self._draw_download_tool_button()
 
     def _draw_download_tool_button(self):
-        """工具栏蓝→紫渐变按钮：Canvas 逐列绘制渐变色并叠加白色文字。"""
+        """工具栏淡粉色渐变按钮：Canvas 逐列绘制渐变色并叠加文字。"""
         canvas = getattr(self, "download_tool_canvas", None)
         if canvas is None:
             return
@@ -904,7 +1105,7 @@ class App:
             for x in range(width):
                 color = _mix_hex(c1, c2, x / max(1, width - 1))
                 canvas.create_line(x, 0, x, height, fill=color)
-            canvas.create_text(width // 2, height // 2, text=text, fill="#FFFFFF",
+            canvas.create_text(width // 2, height // 2, text=text, fill=p["grad_fg"],
                                font=(self.family, 10, "bold"))
         except tk.TclError:
             pass
@@ -1298,10 +1499,24 @@ class App:
         self.dl_cookie_hint_lbl = ttk.Label(inner, text=self.t("dl_cookie_hint"), style="CardSub.TLabel")
         self.dl_cookie_hint_lbl.pack(anchor="w", padx=(110, 0), pady=(2, 6))
 
-        act_row = ttk.Frame(inner, style="Card.TFrame")
-        act_row.pack(fill="x", pady=(2, 8))
-        self.dl_quality_lbl = ttk.Label(act_row, text=self.t("dl_quality_hint"), style="CardSub.TLabel")
+        quality_row = ttk.Frame(inner, style="Card.TFrame")
+        quality_row.pack(fill="x")
+        self.dl_quality_lbl = ttk.Label(quality_row, text=self.t("dl_quality_select"),
+                                        style="Card.TLabel", width=13, anchor="w")
         self.dl_quality_lbl.pack(side="left")
+        self.dl_level_var = tk.StringVar(value="")
+        self.dl_level_box = ttk.Combobox(
+            quality_row, textvariable=self.dl_level_var, state="readonly", width=26,
+            values=[self.t(key) for _code, key in DL_LEVELS],
+        )
+        self.dl_level_box.current(DEFAULT_DL_LEVEL_INDEX)
+        self.dl_level_box.pack(side="left")
+        self.dl_quality_hint_lbl = ttk.Label(quality_row, text=self.t("dl_quality_hint"),
+                                             style="CardSub.TLabel")
+        self.dl_quality_hint_lbl.pack(side="left", padx=(12, 0))
+
+        act_row = ttk.Frame(inner, style="Card.TFrame")
+        act_row.pack(fill="x", pady=(10, 8))
         self.dl_action_btn = ttk.Button(act_row, text=self.t("dl_start"), style="Accent.TButton",
                                         command=self._on_dl_action)
         self.dl_action_btn.pack(side="right")
@@ -1327,12 +1542,15 @@ class App:
         self.dl_count_var = tk.StringVar(value=self.t("dl_count", n=0, created=0, failed=0, skipped=0))
         self.dl_count_lbl = ttk.Label(head, textvariable=self.dl_count_var, style="CardSub.TLabel")
         self.dl_count_lbl.pack(side="left", padx=(10, 0))
-        self.dl_stop_preview_btn = ttk.Button(head, text=self.t("dl_stop_preview"),
-                                              style="Small.TButton", command=self._stop_preview_clicked)
-        self.dl_stop_preview_btn.pack(side="right")
-        self.dl_preview_btn = ttk.Button(head, text=self.t("dl_preview"),
-                                         style="Small.TButton", command=self._preview_selected)
-        self.dl_preview_btn.pack(side="right", padx=(0, 6))
+        self.dl_replay_btn = IconButton(head, "replay", self._replay_selected,
+                                        self.t("dl_replay"), family=self.family)
+        self.dl_replay_btn.pack(side="right")
+        self.dl_pause_btn = IconButton(head, "pause", self._pause_preview,
+                                       self.t("dl_pause"), family=self.family)
+        self.dl_pause_btn.pack(side="right", padx=(0, 6))
+        self.dl_play_btn = IconButton(head, "play", self._play_selected,
+                                      self.t("dl_play"), family=self.family)
+        self.dl_play_btn.pack(side="right", padx=(0, 6))
         self.dl_preview_lbl = ttk.Label(songs, text=self.t("dl_preview_idle"), style="CardSub.TLabel")
         self.dl_preview_lbl.pack(anchor="w", padx=12, pady=(0, 4))
 
@@ -1351,6 +1569,15 @@ class App:
         vsb.pack(side="right", fill="y")
         self.dl_tree.bind("<<TreeviewSelect>>", self._on_dl_select)
         self.dl_tree.bind("<Double-1>", self._on_dl_double_click)
+        self.dl_tree.bind("<Button-3>", self._on_dl_right_click)
+        if sys.platform == "darwin":
+            self.dl_tree.bind("<Button-2>", self._on_dl_right_click)
+
+        self.dl_menu = tk.Menu(self.root, tearoff=0)
+        self.dl_menu.add_command(label=self.t("dl_menu_view_info"),
+                                 command=self._dl_menu_view_info)
+        self.dl_menu.add_command(label=self.t("dl_menu_open_explorer"),
+                                 command=self._dl_menu_open_explorer)
 
         self.dl_detail_lbl = ttk.Label(songs, text=self.t("dl_detail_idle"), style="CardSub.TLabel")
         self.dl_detail_lbl.pack(anchor="w", padx=12, pady=(0, 8))
@@ -1400,6 +1627,7 @@ class App:
         self._dl_cancel_event = event
         self.dl_running = True
         cookie = netease.parse_cookie(self.dl_cookie_var.get())
+        level = self._selected_dl_level()
         self._set_dl_controls(True)
         self._refresh_dl_action_button()
         self._refresh_dl_count()
@@ -1413,7 +1641,7 @@ class App:
         self.set_status("status_dl_preparing")
         threading.Thread(
             target=self._dl_prepare_worker,
-            args=(link, folder, cookie, event),
+            args=(link, folder, cookie, event, level),
             daemon=True,
         ).start()
 
@@ -1426,7 +1654,8 @@ class App:
         self._refresh_dl_action_button()
         self.set_status("status_dl_cancelling")
 
-    def _dl_prepare_worker(self, link: str, folder: Path, cookie: dict, event: threading.Event):
+    def _dl_prepare_worker(self, link: str, folder: Path, cookie: dict,
+                           event: threading.Event, level: str):
         client = None
         try:
             if event.is_set():
@@ -1447,7 +1676,7 @@ class App:
                 kind = "song"
             self.post("dl_prepared", "", {
                 "kind": kind, "name": name, "tracks": tracks,
-                "folder": str(folder), "cookie": cookie,
+                "folder": str(folder), "cookie": cookie, "level": level,
             })
         except netease.NeteaseError as exc:
             self.post("dl_prepare_error", "", {"code": exc.code, "detail": exc.detail})
@@ -1489,6 +1718,7 @@ class App:
                 "path": None,
                 "code": "",
                 "detail": "",
+                "level": payload.get("level") or "hires",
             }
             self.dl_order.append(iid)
             self._insert_row(self.dl_tree, iid, self._dl_row_values(iid))
@@ -1509,11 +1739,12 @@ class App:
         reserved_lock = threading.Lock()
         folder = Path(payload["folder"])
         cookie = payload.get("cookie") or {}
+        level = payload.get("level") or "hires"
         workers = min(4, self._dl_total)
         for _ in range(workers):
             threading.Thread(
                 target=self._dl_worker,
-                args=(job_queue, folder, cookie, event, reserved, reserved_lock),
+                args=(job_queue, folder, cookie, level, event, reserved, reserved_lock),
                 daemon=True,
             ).start()
 
@@ -1539,8 +1770,8 @@ class App:
         messagebox.showwarning(self.t("dl_title"), msg, parent=self.root)
 
     def _dl_worker(self, jobs: "queue.Queue[tuple[str, netease.Track]]", folder: Path,
-                  cookie: dict, event: threading.Event, reserved: set[Path],
-                  reserved_lock: threading.Lock):
+                  cookie: dict, level: str, event: threading.Event,
+                  reserved: set[Path], reserved_lock: threading.Lock):
         client = netease.NeteaseClient(cookie=cookie)
         try:
             while True:
@@ -1572,7 +1803,7 @@ class App:
                             raise netease.NeteaseError("cancelled")
                         try:
                             result = netease.download_track(
-                                track, folder, client, level="hires",
+                                track, folder, client, level=level,
                                 progress_cb=on_progress, cancel_event=event,
                                 reserved=reserved, lock=reserved_lock,
                             )
@@ -1697,6 +1928,8 @@ class App:
         for w in (self.dl_link_entry, self.dl_out_entry, self.dl_browse_btn,
                   self.dl_cookie_entry):
             w.configure(state=state)
+        if hasattr(self, "dl_level_box"):
+            self.dl_level_box.configure(state="disabled" if locked else "readonly")
 
     def _refresh_dl_action_button(self):
         btn = getattr(self, "dl_action_btn", None)
@@ -1803,6 +2036,143 @@ class App:
             return
         self._preview_selected()
 
+    def _on_dl_right_click(self, event):
+        """下载列表右键菜单：选中行后弹出查看信息 / 在资源管理器中打开。"""
+        if not hasattr(self, "dl_tree"):
+            return "break"
+        iid = self.dl_tree.identify_row(event.y)
+        if not iid:
+            return "break"
+        self.dl_tree.selection_set(iid)
+        self.dl_tree.focus(iid)
+        self._on_dl_select()
+        self._dl_menu_iid = iid
+        item = self.dl_items.get(iid) or {}
+        path = item.get("path")
+        can_open = isinstance(path, Path) and path.is_file()
+        self.dl_menu.entryconfigure(0, label=self.t("dl_menu_view_info"), state="normal")
+        self.dl_menu.entryconfigure(1, label=self.t("dl_menu_open_explorer"),
+                                    state="normal" if can_open else "disabled")
+        try:
+            self.dl_menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            self.dl_menu.grab_release()
+        return "break"
+
+    def _dl_menu_target_iid(self) -> str | None:
+        iid = self._dl_menu_iid
+        if iid in self.dl_items:
+            return iid
+        iid = self._selected_dl_iid()
+        return iid if iid in self.dl_items else None
+
+    def _dl_menu_view_info(self):
+        iid = self._dl_menu_target_iid()
+        if iid is None:
+            return
+        item = self.dl_items[iid]
+        path = item.get("path")
+        if not isinstance(path, Path) or not path.is_file():
+            self._show_dl_info(item, None, self.t("dl_err_preview_missing"))
+            return
+        self._dl_info_token += 1
+        token = self._dl_info_token
+        threading.Thread(
+            target=self._dl_info_worker,
+            args=(token, iid, path),
+            daemon=True,
+        ).start()
+
+    def _dl_info_worker(self, token: int, iid: str, path: Path):
+        data: dict = {"iid": iid, "error": ""}
+        try:
+            data["size"] = path.stat().st_size
+            info = analyzer.probe_media(path)
+            data["spec"] = declared_spec(info)
+            data["duration"] = info.duration_sec
+            data["bitrate"] = info.avg_bitrate_kbps
+        except Exception as exc:  # noqa: BLE001
+            data["error"] = str(exc)
+        self.post("dl_info_ready", str(token), data)
+
+    def _handle_dl_info_ready(self, token: str, payload: dict):
+        try:
+            if int(token) != self._dl_info_token:
+                return
+        except (TypeError, ValueError):
+            return
+        iid = payload.get("iid")
+        item = self.dl_items.get(iid) if iid else None
+        if item is None:
+            return
+        error = payload.get("error") or ""
+        if error:
+            self._show_dl_info(item, None, self.t("dl_err_probe", detail=error))
+        else:
+            self._show_dl_info(item, payload, "")
+
+    def _dl_info_text(self, item: dict, probed: dict | None = None, error: str = "") -> str:
+        track = item["track"]
+        lines = [
+            self.t("dl_info_name") + ": " + track.name,
+            self.t("dl_info_artist") + ": " + (track.artists or "—"),
+            self.t("dl_info_album") + ": " + (track.album or "—"),
+            self.t("dl_info_status") + ": " + self.t("dl_state_" + item["state"]),
+        ]
+        level = item.get("level")
+        if level in DL_LEVEL_LABEL_KEYS:
+            lines.append(self.t("dl_info_quality") + ": " + self.t(DL_LEVEL_LABEL_KEYS[level]))
+        path = item.get("path")
+        if isinstance(path, Path):
+            lines.append(self.t("dl_info_path") + ": " + str(path))
+        if probed:
+            if probed.get("spec"):
+                lines.append(self.t("dl_info_spec") + ": " + str(probed["spec"]))
+            try:
+                duration = float(probed.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0.0
+            if duration > 0:
+                lines.append(self.t("dl_info_duration") + ": " + _fmt_duration(duration))
+            try:
+                bitrate = float(probed.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                bitrate = 0.0
+            if bitrate > 0:
+                lines.append(self.t("dl_info_bitrate") + ": " + f"{bitrate:.1f} kbps")
+            try:
+                size = int(probed.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size > 0:
+                lines.append(self.t("dl_info_size") + ": " + _fmt_size(size))
+        if error:
+            lines.append(error)
+        return "\n".join(lines)
+
+    def _show_dl_info(self, item: dict, probed: dict | None, error: str = ""):
+        messagebox.showinfo(
+            self.t("dl_info_title"),
+            self._dl_info_text(item, probed, error),
+            parent=self.root,
+        )
+
+    def _dl_menu_open_explorer(self):
+        iid = self._dl_menu_target_iid()
+        if iid is None:
+            return
+        path = self.dl_items[iid].get("path")
+        if not isinstance(path, Path) or not path.is_file():
+            messagebox.showinfo(self.t("dl_title"), self.t("dl_err_preview_missing"),
+                                parent=self.root)
+            return
+        try:
+            _reveal_in_explorer(path)
+        except OSError as exc:
+            messagebox.showerror(self.t("dl_title"),
+                                 self.t("dl_open_failed", detail=str(exc)),
+                                 parent=self.root)
+
     def _refresh_dl_detail(self):
         lbl = getattr(self, "dl_detail_lbl", None)
         if lbl is None:
@@ -1866,42 +2236,129 @@ class App:
         key, kwargs = self._preview_state
         lbl.configure(text=self.t(key, **kwargs))
 
-    def _refresh_dl_preview_buttons(self):
-        preview_btn = getattr(self, "dl_preview_btn", None)
-        stop_btn = getattr(self, "dl_stop_preview_btn", None)
-        if preview_btn is None or stop_btn is None:
-            return
-        can_preview = False
+    def _selected_previewable(self) -> tuple[str | None, Path | None]:
+        """返回当前选中行 iid 与可预览路径（未完成 / 文件缺失时路径为 None）。"""
         iid = self._selected_dl_iid()
+        if iid is None or iid not in self.dl_items:
+            return None, None
+        item = self.dl_items[iid]
+        if item["state"] not in DL_DONE_STATES:
+            return iid, None
+        path = item.get("path")
+        if not isinstance(path, Path) or not path.is_file():
+            return iid, None
+        return iid, path
+
+    def _refresh_dl_preview_buttons(self):
+        play_btn = getattr(self, "dl_play_btn", None)
+        pause_btn = getattr(self, "dl_pause_btn", None)
+        replay_btn = getattr(self, "dl_replay_btn", None)
+        if play_btn is None or pause_btn is None or replay_btn is None:
+            return
+        iid = self._selected_dl_iid()
+        can_preview = False
         if iid is not None and iid in self.dl_items:
             item = self.dl_items[iid]
             path = item.get("path")
             can_preview = (item["state"] in DL_DONE_STATES
                            and isinstance(path, Path) and path.is_file())
-        preview_btn.configure(state="normal" if can_preview else "disabled")
-        active = (self._preview_preparing_token is not None
-                  or self._preview_playing_token is not None)
-        stop_btn.configure(state="normal" if active else "disabled")
+        preparing = self._preview_preparing_token is not None
+        playing = self._preview_playing_token is not None and not self._preview_paused
+        same = self._preview_iid == iid
+        # 播放：选中可预览曲目；暂停同一首时可续播；正在播放同一首时禁用
+        play_btn.set_enabled(can_preview and not preparing and not (playing and same))
+        # 暂停：仅在真正播放中可用
+        pause_btn.set_enabled(playing and not preparing)
+        # 重播：选中可预览曲目（准备期间禁用，避免重复提交）
+        replay_btn.set_enabled(can_preview and not preparing)
 
-    def _preview_selected(self):
-        iid = self._selected_dl_iid()
-        if iid is None or iid not in self.dl_items:
+    def _reset_preview_session(self):
+        self._preview_preparing_token = None
+        self._preview_playing_token = None
+        self._preview_iid = None
+        self._preview_wav = None
+        self._preview_duration = 0.0
+        self._preview_offset = 0.0
+        self._preview_started_at = 0.0
+        self._preview_paused = False
+
+    def _cancel_preview_timer(self):
+        if self._preview_after is not None:
+            try:
+                self.root.after_cancel(self._preview_after)
+            except tk.TclError:
+                pass
+            self._preview_after = None
+
+    def _schedule_preview_timer(self, token: int, seconds: float):
+        self._cancel_preview_timer()
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        if seconds > 0:
+            ms = max(200, int(seconds * 1000) + 300)
+            self._preview_after = self.root.after(
+                ms, lambda t=token: self._on_preview_timer(t))
+
+    def _set_preview_error(self, code: str, detail: str = ""):
+        self._cancel_preview_timer()
+        self.preview.stop()
+        self._reset_preview_session()
+        if code == "unsupported":
+            self._set_preview_state("dl_preview_unsupported")
+        else:
+            msg = self._dl_error_text(code, detail)
+            self._set_preview_state("dl_preview_failed", msg=msg)
+        self._refresh_dl_preview_buttons()
+
+    def _play_selected(self):
+        """播放按钮：未播放时开始预览；同一首暂停中则从暂停位置续播。"""
+        iid, path = self._selected_previewable()
+        if iid is None:
             return
         item = self.dl_items[iid]
         if item["state"] not in DL_DONE_STATES:
             return
-        path = item.get("path")
-        if not isinstance(path, Path) or not path.is_file():
+        if path is None:
             self._stop_preview(update_state=False)
             self._set_preview_state("dl_preview_failed",
                                     msg=self._dl_error_text("missing"))
             self._refresh_dl_preview_buttons()
             return
+        if (self._preview_paused and self._preview_iid == iid
+                and self._preview_playing_token is not None
+                and self._preview_wav is not None and self._preview_wav.is_file()):
+            token = self._preview_playing_token
+            if (self._preview_duration > 0
+                    and self._preview_offset >= self._preview_duration - 0.05):
+                self._start_preview_selected(iid, path)
+                return
+            try:
+                remaining = self.preview.play(self._preview_wav, self._preview_offset)
+            except audio_preview.PreviewError as exc:
+                self._set_preview_error(exc.code, exc.detail or str(exc))
+                return
+            self._preview_paused = False
+            self._preview_started_at = time.monotonic()
+            self._set_preview_state("dl_preview_playing", name=item["track"].name)
+            self._refresh_dl_preview_buttons()
+            self._schedule_preview_timer(token, remaining)
+            return
+        self._start_preview_selected(iid, path)
+
+    def _start_preview_selected(self, iid: str, path: Path):
+        item = self.dl_items[iid]
         self._stop_preview(update_state=False)
         self._preview_token += 1
         token = self._preview_token
         self._preview_preparing_token = token
-        self._preview_playing_iid = iid
+        self._preview_iid = iid
+        self._preview_wav = None
+        self._preview_duration = 0.0
+        self._preview_offset = 0.0
+        self._preview_started_at = 0.0
+        self._preview_paused = False
         self._set_preview_state("dl_preview_preparing", name=item["track"].name)
         self._refresh_dl_preview_buttons()
         threading.Thread(
@@ -1909,6 +2366,68 @@ class App:
             args=(token, iid, path),
             daemon=True,
         ).start()
+
+    def _preview_selected(self):
+        """双击列表行：等价于点击播放。"""
+        self._play_selected()
+
+    def _replay_selected(self):
+        """重播按钮：从头播放当前选中曲目。"""
+        iid, path = self._selected_previewable()
+        if iid is None:
+            return
+        item = self.dl_items[iid]
+        if item["state"] not in DL_DONE_STATES:
+            return
+        if path is None:
+            self._stop_preview(update_state=False)
+            self._set_preview_state("dl_preview_failed",
+                                    msg=self._dl_error_text("missing"))
+            self._refresh_dl_preview_buttons()
+            return
+        if (self._preview_iid == iid and self._preview_wav is not None
+                and self._preview_wav.is_file() and self._preview_duration > 0):
+            self._cancel_preview_timer()
+            self.preview.stop()
+            self._preview_token += 1
+            token = self._preview_token
+            self._preview_preparing_token = None
+            self._preview_playing_token = None
+            self._preview_paused = False
+            try:
+                remaining = self.preview.play(self._preview_wav, 0.0)
+            except audio_preview.PreviewError as exc:
+                self._set_preview_error(exc.code, exc.detail or str(exc))
+                return
+            self._preview_playing_token = token
+            self._preview_offset = 0.0
+            self._preview_started_at = time.monotonic()
+            self._set_preview_state("dl_preview_playing", name=item["track"].name)
+            self._refresh_dl_preview_buttons()
+            self._schedule_preview_timer(token, remaining)
+            return
+        self._start_preview_selected(iid, path)
+
+    def _pause_preview(self):
+        """暂停按钮：记录已播放位置并停止 winsound，之后可由播放续播。"""
+        token = self._preview_playing_token
+        if token is None or self._preview_paused or self._preview_preparing_token is not None:
+            return
+        elapsed = self._preview_offset + max(0.0, time.monotonic() - self._preview_started_at)
+        if self._preview_duration > 0 and elapsed >= self._preview_duration - 0.05:
+            self._cancel_preview_timer()
+            self._on_preview_timer(token)
+            return
+        self._cancel_preview_timer()
+        if self._preview_duration > 0:
+            elapsed = min(elapsed, self._preview_duration)
+        self._preview_offset = max(0.0, elapsed)
+        self._preview_paused = True
+        self.preview.stop()
+        item = self.dl_items.get(self._preview_iid) if self._preview_iid else None
+        name = item["track"].name if item else ""
+        self._set_preview_state("dl_preview_paused", name=name)
+        self._refresh_dl_preview_buttons()
 
     def _preview_worker(self, token: int, iid: str, path: Path):
         try:
@@ -1927,76 +2446,54 @@ class App:
         iid = payload.get("iid")
         item = self.dl_items.get(iid) if iid else None
         name = item["track"].name if item else ""
+        wav = Path(payload["wav"])
         try:
-            self.preview.play(Path(payload["wav"]))
+            remaining = self.preview.play(wav)
         except audio_preview.PreviewError as exc:
-            self._preview_preparing_token = None
-            self._preview_playing_token = None
-            self._preview_playing_iid = None
-            if exc.code == "unsupported":
-                self._set_preview_state("dl_preview_unsupported")
-            else:
-                self._set_preview_state("dl_preview_failed",
-                                        msg=self._dl_error_text("unknown", exc.detail or str(exc)))
-            self._refresh_dl_preview_buttons()
+            self._set_preview_error(exc.code, exc.detail or str(exc))
             return
-        self._preview_preparing_token = None
-        self._preview_playing_token = token
-        self._preview_playing_iid = iid
-        self._set_preview_state("dl_preview_playing", name=name)
-        self._refresh_dl_preview_buttons()
         try:
             duration = float(payload.get("duration") or 0)
         except (TypeError, ValueError):
             duration = 0.0
-        if duration > 0:
-            ms = max(200, int(duration * 1000) + 300)
-            self._preview_after = self.root.after(
-                ms, lambda t=token: self._on_preview_timer(t))
+        if duration <= 0:
+            duration = remaining
+        self._preview_preparing_token = None
+        self._preview_playing_token = token
+        self._preview_iid = iid
+        self._preview_wav = wav
+        self._preview_duration = duration
+        self._preview_offset = 0.0
+        self._preview_started_at = time.monotonic()
+        self._preview_paused = False
+        self._set_preview_state("dl_preview_playing", name=name)
+        self._refresh_dl_preview_buttons()
+        self._schedule_preview_timer(token, duration)
 
     def _handle_preview_error(self, token: int, payload: dict):
         if token != self._preview_token or self._preview_preparing_token != token:
             return
-        self._preview_preparing_token = None
-        self._preview_playing_token = None
-        self._preview_playing_iid = None
-        code = payload.get("code") or "unknown"
-        if code == "unsupported":
-            self._set_preview_state("dl_preview_unsupported")
-        else:
-            msg = self._dl_error_text(code, payload.get("detail") or "")
-            self._set_preview_state("dl_preview_failed", msg=msg)
-        self._refresh_dl_preview_buttons()
+        self._set_preview_error(payload.get("code") or "unknown",
+                                payload.get("detail") or "")
 
     def _on_preview_timer(self, token: int):
         self._preview_after = None
-        if token != self._preview_playing_token:
+        if token != self._preview_playing_token or self._preview_paused:
             return
         self._preview_token += 1
-        self._preview_playing_token = None
-        self._preview_playing_iid = None
+        self._reset_preview_session()
         self.preview.stop()
         self._set_preview_state("dl_preview_stopped")
         self._refresh_dl_preview_buttons()
 
     def _stop_preview(self, update_state: bool = True):
-        if self._preview_after is not None:
-            try:
-                self.root.after_cancel(self._preview_after)
-            except tk.TclError:
-                pass
-            self._preview_after = None
+        self._cancel_preview_timer()
         self._preview_token += 1
-        self._preview_preparing_token = None
-        self._preview_playing_token = None
-        self._preview_playing_iid = None
+        self._reset_preview_session()
         self.preview.stop()
         if update_state:
             self._set_preview_state("dl_preview_stopped")
             self._refresh_dl_preview_buttons()
-
-    def _stop_preview_clicked(self):
-        self._stop_preview(update_state=True)
 
     # ------------------------------------------------------------------ 添加/清空
     def add_files(self):
@@ -3009,6 +3506,8 @@ class App:
             self._handle_preview_ready(iid, payload)
         elif tag == "dl_preview_error":
             self._handle_preview_error(iid, payload)
+        elif tag == "dl_info_ready":
+            self._handle_dl_info_ready(iid, payload)
 
     def on_close(self):
         if self._dl_cancel_event is not None:

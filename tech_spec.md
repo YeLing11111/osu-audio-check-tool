@@ -50,7 +50,7 @@ audio-tool/
 ### 1.2 明确不做
 
 - 网易云音乐以外的在线音乐来源（如 QQ 音乐）下载、账号登录流程、下载前在线试听；仅提供网易云音乐单曲 / 歌单下载（beta，见 9.5）。
-- 播放器、播放进度、实时麦克风频谱、本地音乐库管理；仅对已下载完成的音频提供内置“播放/停止”轻量预览。
+- 播放器、播放进度、实时麦克风频谱、本地音乐库管理；仅对已下载完成的音频提供内置“播放 / 暂停 / 重播”轻量预览。
 - 数据库、媒体库管理、撤销/重做、任务暂停/恢复、取消按钮、断点续转。
 - 位深造假检查（如 24bit 填充）、有损转无损鉴别、响度归一化、变速变调、剪辑。
 - 标签编辑、封面嵌入或复制（转换时保留文本元数据并丢弃封面）。
@@ -665,7 +665,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 **入口与页面切换**
 
-- 顶部工具栏在“添加音频 / 添加音频文件夹 / 刷新 / 删除 / 清空 / 检查”同一行靠近右端提供蓝→紫渐变按钮“音频下载工具(beta)”（`tk.Canvas` 自绘，支持悬停变色）。
+- 顶部工具栏在“添加音频 / 添加音频文件夹 / 刷新 / 删除 / 清空 / 检查”同一行靠近右端提供淡粉色渐变按钮“音频下载工具(beta)”（`tk.Canvas` 自绘，支持悬停变色；浅色主题 `#FADCE9 → #F4A9C7`，深色主题 `#F7C6DC → #F09CBE`）。
 - 点击后隐藏主界面内容（工具栏、文件列表、Notebook），进入与“文件列表”同级的新下载页；下载页保留顶部标题栏与底部状态栏，并提供“返回”按钮。
 - 返回主界面后文件列表状态保持不变；已启动的下载任务在后台继续运行。
 - 下载页与主界面一样适配四语言与浅色 / 深色主题切换。
@@ -675,14 +675,16 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 - 分享链接输入框（支持整段分享文案、裸短链与多链接文本，含 `163cn.tv` 短链）。
 - 保存文件夹输入框 + “浏览” + “打开文件夹”；默认值来自 `settings.json` 的 `download_dir`，无记录时使用 `~/Music/OsuAudioCheck`（不自动创建，开始下载时按需创建并记住目录）。
 - 可选 Cookie 输入框（支持 `MUSIC_U=...; __csrf=...` 或只填单个 token，自动补 `MUSIC_U`）；默认匿名访问，仅本次运行使用。
+- 下载音质下拉框（`ttk.Combobox`，只读）：8 档顺序为 标准 / 较高 / 极高 / 无损 / Hi-Res / 高清环绕声 / 沉浸环绕声 / 超清母带，对应网易云接口 `level` 值 `standard` / `higher` / `exhigh` / `lossless` / `hires` / `jyeffect` / `sky` / `jymaster`；默认第 5 项 `hires`（Hi-Res）。下载运行期间禁用，语言切换时保留所选索引并刷新各档文案。
 - “开始下载 / 取消下载”按钮、总体进度条与 `已完成/总数` 标签、下载列表（列：序号 / 歌曲 / 歌手 / 状态 / 进度）与汇总计数（总曲数 / 成功 / 失败 / 跳过）。
-- 选中已完成歌曲后“预览”启用，“停止预览”在准备或播放中启用；列表下方显示选中项详情（保存路径、试听提示、错误原因等）。
+- 列表右上方提供 **播放 / 暂停 / 重播** 三个 `tk.Canvas` 自绘图标按钮（带悬停态、禁用态与 tooltip），双击列表行等价于播放。选中已完成（或试听片段）且本地文件存在的歌曲时播放 / 重播可用；仅真正播放中时暂停可用；准备中三个按钮均禁用。暂停同一首后播放按钮变为“从暂停位置续播”，重播始终从头开始。列表下方显示选中项详情（保存路径、试听提示、错误原因等）。
+- 下载列表右键菜单（`tk.Menu`）：**查看音频信息**（对已下载文件在后台线程调用 `analyzer.probe_media` 获取规格、时长、平均码率，连同歌曲 / 歌手 / 专辑 / 状态 / 下载音质 / 路径 / 大小以对话框显示，读取失败友好提示）与 **在资源管理器中打开**（Windows 使用 `explorer /select,<path>` 定位文件，macOS 使用 `open -R`，其他平台打开所在目录；未完成或文件缺失时禁用 / 提示）。右键会先选中该行并同步菜单文案与当前语言。
 
 **解析与下载流程（netease.py）**
 
 1. 从分享文本中提取 `music.163.com` / `y.music.163.com` 单曲或歌单链接，或解析 `163cn.tv` 短链跳转后识别；链接无效、为空分别映射为错误码。
 2. 歌单：`POST /api/v6/playlist/detail` 获取 `trackIds`（为空时回退 `tracks`）→ 批量 `/weapi/v3/song/detail`（每批最多 500 个 id，weapi 失败时回退明文 `/api/v3/song/detail`）获取歌曲名、歌手、专辑、时长；单曲：直接查询歌曲详情。
-3. 每首歌曲经 `/eapi/song/enhance/player/url/v1`（`level=hires`、`encodeType=flac`）获取直链；weapi/eapi 加密与请求头参考 MusicHelper 的 `node/util/crypto.js`、`node/util/request.js`。接口返回 `freeTrialInfo` 时标记为试听片段。
+3. 每首歌曲经 `/eapi/song/enhance/player/url/v1`（`level` 取界面所选音质，默认 `hires`；`encodeType=flac`；`level=sky` 时附加 `immerseType=c51`）获取直链；weapi/eapi 加密与请求头参考 MusicHelper 的 `node/util/crypto.js`、`node/util/request.js`。接口返回 `freeTrialInfo` 时标记为试听片段。实际返回格式与码率以接口为准（例如无权限时可能降级）。
 4. 歌单固定采用 **模式 2**（多线程）下载：有界并发 `min(4, 曲目总数)` 个 worker 从队列取任务；单曲复用同一流程。
 5. 下载先写入同目录 `<文件名>.part`，完整校验（HTTP 状态、非 HTML、Content-Length / 非空）后 `os.replace` 原子替换为最终文件；失败或取消时清理 `.part`。
 6. 文件名 `<歌曲> - <歌手><扩展名>`（无歌手时仅歌曲名），非法字符替换，过长截断；已存在或本批次已预留时自动使用 ` (2)`、` (3)`…… 绝不覆盖；扩展名按接口返回类型 / URL 推断。
@@ -691,9 +693,9 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 **内置预览（audio_preview.py）**
 
-- 仅对已下载完成的本地文件提供预览，不做下载前在线试听。
-- 后台线程调用 `ffmpeg` 将源文件解码为 44.1 kHz / 立体声 / 16-bit PCM 临时 WAV，缓存于系统临时目录下的 `OsuAudioCheck-preview-*`；解码失败 / 文件缺失 / FFmpeg 不可用分别映射为错误码。
-- 主线程用 Windows `winsound.PlaySound(..., SND_FILENAME | SND_ASYNC | SND_NODEFAULT)` 异步播放；切换预览或点击“停止预览”会停止上一首；根据 WAV 时长设置定时器在播完后复位状态。
+- 仅对已下载完成的本地文件（状态为已完成或试听片段且文件仍存在）提供预览，不做下载前在线试听。
+- 预览状态机：idle / preparing / playing / paused / stopped。后台线程调用 `ffmpeg` 将源文件解码为 44.1 kHz / 立体声 / 16-bit PCM 临时 WAV，缓存于系统临时目录下的 `OsuAudioCheck-preview-*`；解码失败 / 文件缺失 / FFmpeg 不可用分别映射为错误码。
+- 主线程用 Windows `winsound.PlaySound(..., SND_FILENAME | SND_ASYNC | SND_NODEFAULT)` 异步播放。`winsound` 无原生暂停能力：暂停时记录已播放位置（`time.monotonic()` 计时 + 历史偏移）、取消结束定时器并 `PlaySound(None, 0)` 停止；播放按钮从暂停位置续播时由 `audio_preview.slice_from` 从临时 WAV 截取剩余部分生成缓存切片（`<hash>-resume-<ms>.wav`）后播放，重播则从 0 秒重新开始（同一首仍在会话中时直接复用已解码 WAV，否则走准备流程/命中解码缓存）。根据剩余时长设置定时器，播完后自动复位为 stopped；切换歌曲重新播放、重新开始下载或关闭窗口时停止当前播放并清理计时器。
 - 非 Windows 平台提示“当前平台不支持内置预览”；退出时停止播放并清理临时目录。
 
 ## 10. 线程与错误处理
@@ -703,7 +705,7 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 - Tkinter 控件只能在主线程访问。工作线程只负责调用分析/检查/转换函数，结果通过 `queue.Queue` 投递；主线程用 `root.after(80, poll)` 定时取出并更新控件。禁止在工作线程里直接改 `StringVar` 或操作 Treeview。
 - 页签一/二的批量分析、检查：各用一个后台线程顺序处理，避免同时启动大量探测。
 - 页签三的预检：一个后台线程顺序处理。转换：`ThreadPoolExecutor(max_workers=min(4, max(1, os.cpu_count() or 2)))`，每个文件调用一次 `convert_one`；`convert_one` 自行捕获所有异常为 `ConvertResult(FAILED)`，future 最外层再兜底一次。
-- 音频下载工具：链接解析与歌曲 / 歌单查询在单个后台准备线程执行，结果经队列投递主线程；确认曲目后启动 `min(4, 曲目总数)` 个后台下载线程从共享队列取任务，逐首调用 `download_track`，进度与最终状态同样经队列投递并按 tag / iid 分发。取消时置位 `threading.Event`，所有 worker 停止并向主线程上报已取消；关闭窗口时同时置位取消事件。内置预览的解码在后台线程执行，播放 / 停止只在主线程调用 `winsound`。
+- 音频下载工具：链接解析与歌曲 / 歌单查询在单个后台准备线程执行，结果（含界面所选音质 `level`）经队列投递主线程；确认曲目后启动 `min(4, 曲目总数)` 个后台下载线程从共享队列取任务，逐首调用 `download_track(level=...)`，进度与最终状态同样经队列投递并按 tag / iid 分发。取消时置位 `threading.Event`，所有 worker 停止并向主线程上报已取消；关闭窗口时同时置位取消事件。内置预览的解码在后台线程执行，播放 / 暂停 / 续播切片 / 停止只在主线程调用 `winsound`；右键“查看音频信息”的 `probe_media` 也在后台线程执行，结果经 `dl_info_ready` 队列消息回到主线程弹窗。
 - 运行中切换页面/页签不影响任务；关闭窗口时置停止标志，尽量终止已登记的活跃 FFmpeg 子进程，并在 `finally` 中清理临时目录；下载关闭窗口时停止预览并清理预览临时目录。已发布到输出目录的文件与已下载完成的音频不能被破坏。
 
 ### 10.2 错误处理清单
@@ -788,8 +790,8 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 
 ### 11.5 音频下载工具测试
 
-- 自动化测试（不联网、不依赖 Tkinter）：链接解析（单曲 / 歌单 / `#/` 页面链接 / 分享文案 / 裸短链 / 无效输入 / 短链网络错误）、Cookie 解析、weapi/eapi 加密与解密、扩展名与文件名清理、重名与预留去重、`fetch_song_url` 的试听与无链接处理、歌单解析（`trackIds` 与详情回退）、流式下载写入 `.part` 后原子替换、取消 / 出错清理半成品与预留项、不覆盖已有文件；`audio_preview` 的临时 WAV 解码与缓存、缺失 / 损坏 / FFmpeg 错误、非 Windows 提示、临时目录清理；`settings.json` 中下载目录持久化与四语言下载文案键 / 占位符对齐。
-- 手工验收：点击工具栏渐变按钮进入下载页，返回后文件列表状态不变；单曲与歌单（含分享文案和 `163cn.tv` 短链）可下载到指定目录，目录被记住；填写 Cookie 可下载会员 / 无损曲目且 Cookie 不落盘；下载中取消可立即停止并清理 `.part`；下载完成的本地文件可预览 / 停止预览，切换预览会停止上一首；试听片段有明确标记与提示；深色 / 浅色主题与四语言切换下下载页布局和文案正常。
+- 自动化测试（不联网、不依赖 Tkinter）：链接解析（单曲 / 歌单 / `#/` 页面链接 / 分享文案 / 裸短链 / 无效输入 / 短链网络错误）、Cookie 解析、weapi/eapi 加密与解密、扩展名与文件名清理、重名与预留去重、`fetch_song_url` 的试听与无链接处理、音质 `level` 透传与 `sky` 的 `immerseType=c51`、歌单解析（`trackIds` 与详情回退）、流式下载写入 `.part` 后原子替换、取消 / 出错清理半成品与预留项、不覆盖已有文件；8 档音质顺序 / 默认第 5 项 Hi-Res、`settings.json` 中下载目录持久化、四语言下载文案键 / 占位符对齐、`_dl_prepare_worker` / `_dl_worker` 音质透传、`_dl_info_text` 信息格式化、`_reveal_in_explorer` 调用参数、预览按钮启用规则与播放 / 暂停 / 续播 / 重播 / 播完复位状态机；`audio_preview` 的临时 WAV 解码与缓存、按偏移切片续播与缓存、缺失 / 损坏 / FFmpeg 错误、非 Windows 提示、临时目录清理。
+- 手工验收：点击工具栏淡粉色渐变按钮进入下载页，返回后文件列表状态不变；下载页副标题仅显示“目前仅支持网易云音乐单曲与歌单”；音质下拉框 8 档默认 Hi-Res，切换不同音质下载并按返回结果为准；单曲与歌单（含分享文案和 `163cn.tv` 短链）可下载到指定目录，目录被记住；填写 Cookie 可下载会员 / 无损曲目且 Cookie 不落盘；下载中取消可立即停止并清理 `.part`；下载完成的本地文件可用播放 / 暂停 / 重播图标按钮与双击预览，暂停后播放从暂停位置续播、重播从头开始，切换歌曲 / 重新下载 / 关闭窗口会正确停止；右键查看音频信息（含已完成文件规格）与在资源管理器中定位文件正常，未完成 / 缺失文件有合理禁用或提示；试听片段有明确标记与提示；深色 / 浅色主题与四语言切换下下载页布局、按钮提示与右键菜单文案正常。
 
 ---
 
@@ -825,7 +827,8 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 | 并发转换 | `min(4, max(1, os.cpu_count() or 2))` 个 worker |
 | 并发下载 | `min(4, 曲目总数)` 个 worker（歌单固定模式 2 多线程） |
 | 下载失败重试 | 网络 / HTTP / API 类错误最多 3 次（退避 0.8s、1.6s） |
-| 预览格式 | FFmpeg 解码为 44.1 kHz / 2 声道 / 16-bit PCM 临时 WAV，`winsound` 异步播放 |
+| 预览格式 | FFmpeg 解码为 44.1 kHz / 2 声道 / 16-bit PCM 临时 WAV，`winsound` 异步播放；暂停续播时按偏移生成临时 WAV 切片 |
+| 下载音质 | 8 档：standard / higher / exhigh / lossless / hires（默认）/ jyeffect / sky / jymaster |
 | 清理策略 | 只发布合规结果；临时目录在 `dest_dir` 下并在 finally 删除 |
 
 已确认的业务口径：

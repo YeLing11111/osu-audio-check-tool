@@ -209,6 +209,34 @@ def test_fetch_song_url_parses_trial_and_missing_url(monkeypatch):
         client.close()
 
 
+def test_fetch_song_url_passes_level_and_sky_immerse_type(monkeypatch):
+    client = netease.NeteaseClient()
+    try:
+        captured = []
+
+        def fake_post(_path, data):
+            captured.append(dict(data))
+            return {
+                "code": 200,
+                "data": [{
+                    "url": "https://x/a.flac", "type": "flac", "br": 1000,
+                    "size": 10, "level": data["level"],
+                }],
+            }
+
+        monkeypatch.setattr(client, "_eapi_post", fake_post)
+        got = client.fetch_song_url("1", level="jymaster")
+        assert captured[-1]["level"] == "jymaster"
+        assert "immerseType" not in captured[-1]
+        assert got.level == "jymaster"
+
+        client.fetch_song_url("1", level="sky")
+        assert captured[-1]["level"] == "sky"
+        assert captured[-1]["immerseType"] == "c51"
+    finally:
+        client.close()
+
+
 def test_fetch_playlist_uses_track_ids_and_details(monkeypatch):
     client = netease.NeteaseClient()
     try:
@@ -287,6 +315,15 @@ def test_download_track_streams_to_part_then_replaces(tmp_path):
     assert not list(tmp_path.glob("*.part"))
     assert response.closed
     assert result.path in reserved
+
+
+def test_download_track_forwards_custom_level(tmp_path):
+    song = _song(size=4)
+    response = FakeResponse([b"abcd"], headers={"Content-Length": "4"})
+    client = FakeClient(song, response)
+    result = netease.download_track(_track(), tmp_path, client, level="sky")
+    assert client.url_calls == [("1", "sky")]
+    assert result.path.read_bytes() == b"abcd"
 
 
 def test_download_track_cancel_cleans_partial_file(tmp_path):

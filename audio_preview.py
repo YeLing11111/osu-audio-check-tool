@@ -27,7 +27,7 @@ class PreviewError(Exception):
 
 
 class AudioPreview:
-    """管理临时 WAV 与系统异步播放，支持播放 / 停止 / 关闭清理。"""
+    """管理临时 WAV 与系统异步播放，支持播放 / 暂停后按偏移续播 / 停止。"""
 
     def __init__(self, ffmpeg: Optional[str] = None, temp_root: Optional[Path] = None):
         self._ffmpeg = ffmpeg
@@ -118,15 +118,84 @@ class AudioPreview:
             raise PreviewError("unsupported", str(exc)) from exc
         return winsound
 
-    def play(self, wav: Path) -> None:
+    @staticmethod
+    def wav_duration(wav: Path) -> float:
+        try:
+            with wave.open(str(wav), "rb") as wf:
+                return wf.getnframes() / float(wf.getframerate() or 44100)
+        except (OSError, wave.Error, EOFError) as exc:
+            raise PreviewError("decode", str(exc)) from exc
+
+    def slice_from(self, wav: Path, offset: float) -> tuple[Path, float]:
+        """从 offset 秒开始截取 WAV 到临时文件，返回 (路径, 剩余时长秒)。
+
+        winsound 不支持原生暂停 / 续播；暂停时记录位置，续播时从该位置起
+        播放一个临时切片即可，避免重新解码源音频。
+        """
+        wav = Path(wav)
+        offset = max(0.0, float(offset or 0.0))
+        if offset <= 0.0:
+            return wav, self.wav_duration(wav)
+        try:
+            with wave.open(str(wav), "rb") as wf:
+                rate = wf.getframerate() or 44100
+                channels = wf.getnchannels()
+                width = wf.getsampwidth()
+                total = wf.getnframes()
+                start = min(total, int(offset * rate))
+                remaining = total - start
+                if remaining <= 0:
+                    raise PreviewError("decode", "offset beyond end of audio")
+                target = wav.parent / f"{wav.stem}-resume-{int(round(offset * 1000))}.wav"
+                if not target.is_file():
+                    tmp = target.with_suffix(".tmp.wav")
+                    wf.setpos(start)
+                    copied = 0
+                    frame_bytes = max(1, channels * width)
+                    try:
+                        with wave.open(str(tmp), "wb") as out:
+                            out.setnchannels(channels)
+                            out.setsampwidth(width)
+                            out.setframerate(rate)
+                            # 分块复制，避免长音频暂停 / 续播时占用大量内存
+                            while copied < remaining:
+                                chunk = wf.readframes(min(65536, remaining - copied))
+                                if not chunk:
+                                    break
+                                out.writeframes(chunk)
+                                copied += len(chunk) // frame_bytes
+                        if copied <= 0:
+                            raise PreviewError("decode", "offset beyond end of audio")
+                        os.replace(tmp, target)
+                    except PreviewError:
+                        raise
+                    except (OSError, wave.Error) as exc:
+                        raise PreviewError("decode", str(exc)) from exc
+                    finally:
+                        if tmp.exists():
+                            try:
+                                tmp.unlink()
+                            except OSError:
+                                pass
+                    remaining = copied
+                return target, remaining / float(rate)
+        except PreviewError:
+            raise
+        except (OSError, wave.Error, EOFError) as exc:
+            raise PreviewError("decode", str(exc)) from exc
+
+    def play(self, wav: Path, offset: float = 0.0) -> float:
+        """播放 wav（可从 offset 秒续播），返回本次实际播放时长秒。"""
         ws = self._winsound()
-        self._current = Path(wav)
+        target, remaining = self.slice_from(wav, offset)
+        self._current = target
         flags = ws.SND_FILENAME | ws.SND_ASYNC | ws.SND_NODEFAULT
         try:
             ws.PlaySound(str(self._current), flags)
         except RuntimeError as exc:
             self._current = None
             raise PreviewError("play", str(exc)) from exc
+        return remaining
 
     def stop(self) -> None:
         self._current = None

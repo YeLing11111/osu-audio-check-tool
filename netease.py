@@ -2,7 +2,7 @@
 
 接口与加密逻辑参考 MusicHelper 附带的 NeteaseCloudMusicApi（node/）：
 - 歌单：POST /api/v6/playlist/detail + /weapi/v3/song/detail
-- 歌曲链接：POST /eapi/song/enhance/player/url/v1（歌单固定模式 2，默认请求 hires）
+- 歌曲链接：POST /eapi/song/enhance/player/url/v1（歌单固定模式 2，默认请求 hires，可指定所选音质 level）
 本模块不依赖 tkinter，便于单元测试。
 """
 from __future__ import annotations
