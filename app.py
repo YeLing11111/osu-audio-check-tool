@@ -15,6 +15,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tkinter as tk
@@ -22,10 +23,12 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 import analyzer
+import audio_preview
 import bpm
 import compliance
 import converter
 import i18n
+import netease
 
 try:
     from tkinterdnd2 import COPY as DND_COPY, DND_FILES, TkinterDnD
@@ -77,6 +80,24 @@ BPM_ERROR_KEYS = {
 }
 BPM_ERRORS_WITH_DETAIL = {"probe", "ffmpeg", "decode", "unknown"}
 
+# 音频下载失败类型 -> 界面文案键
+DL_ERROR_KEYS = {
+    "empty": "dl_err_empty",
+    "invalid_link": "dl_err_invalid_link",
+    "network": "dl_err_network",
+    "api": "dl_err_api",
+    "no_url": "dl_err_no_url",
+    "cancelled": "dl_err_cancelled",
+    "write": "dl_err_write",
+    "http": "dl_err_http",
+    "missing": "dl_err_preview_missing",
+    "ffmpeg": "dl_err_preview_ffmpeg",
+    "decode": "dl_err_preview_decode",
+    "unsupported": "dl_err_preview_unsupported",
+}
+DL_ACTIVE_STATES = {"pending", "fetching", "downloading"}
+DL_DONE_STATES = {"done", "trial"}
+
 # --------------------------------------------------------------------------- 主题
 THEMES = {
     "light": {
@@ -107,6 +128,8 @@ THEMES = {
         "cutoff_line": "#16A34A",
         "input_bg": "#FFFFFF",
         "disabled": "#9CA3AF",
+        "grad_start": "#2563EB",
+        "grad_end": "#7C3AED",
     },
     "dark": {
         "bg": "#16181D",
@@ -136,6 +159,8 @@ THEMES = {
         "cutoff_line": "#3FB950",
         "input_bg": "#262B36",
         "disabled": "#5B6372",
+        "grad_start": "#3B82F6",
+        "grad_end": "#8B5CF6",
     },
 }
 
@@ -318,6 +343,45 @@ def save_language(lang: str) -> None:
         pass
 
 
+def default_download_dir() -> Path:
+    """默认音频下载目录（仅作为输入框初始值，不会自动创建）。"""
+    return Path.home() / "Music" / "OsuAudioCheck"
+
+
+def load_saved_download_dir() -> str:
+    """读取上次使用的音频下载目录；缺失或无效时返回空字符串。"""
+    data = _read_json(_settings_file(), {})
+    value = data.get("download_dir") if isinstance(data, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def save_download_dir(folder: str) -> None:
+    """保存音频下载目录；写入失败不影响当前下载。"""
+    try:
+        data = _read_json(_settings_file(), {})
+        if not isinstance(data, dict):
+            data = {}
+        data["download_dir"] = str(folder)
+        _write_json_atomic(_settings_file(), data)
+    except OSError:
+        pass
+
+
+def _mix_hex(c1: str, c2: str, t: float) -> str:
+    """按比例混合两个 #RRGGBB 颜色（t=0 取 c1，t=1 取 c2）。"""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02X}" for x, y in zip(a, b))
+
+
+def _fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes} B"
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -372,14 +436,40 @@ class App:
         self._drop_leave_job = None
         self._dnd_ok = False
 
+        # 音频下载工具状态
+        self.page = "main"
+        self.dl_items: dict[str, dict] = {}
+        self.dl_order: list[str] = []
+        self.dl_running = False
+        self._dl_preparing = False
+        self._dl_cancel_event: threading.Event | None = None
+        self._dl_total = 0
+        self._dl_done = 0
+        self._dl_ok = 0
+        self._dl_failed = 0
+        self._dl_skipped = 0
+        self._dl_btn_hover = False
+        self.preview = audio_preview.AudioPreview()
+        self._preview_token = 0
+        self._preview_preparing_token: int | None = None
+        self._preview_playing_token: int | None = None
+        self._preview_playing_iid: str | None = None
+        self._preview_after = None
+        self._preview_state: tuple[str, dict] = ("dl_preview_idle", {})
+
         self._build_header()
+        self._build_statusbar()
+        self.main_page = ttk.Frame(self.root, style="TFrame")
+        self.main_page.pack(fill="both", expand=True)
         self._build_toolbar()
         self._build_file_list()
-        self._build_statusbar()
         self._build_notebook()
+        self._build_download_page()
 
         self._apply_theme()
         self._add_files(load_saved_files())
+        self._refresh_dl_action_button()
+        self._refresh_dl_preview_buttons()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(80, self._poll)
@@ -484,6 +574,35 @@ class App:
         self.on_comp_select()
         self.on_conv_select()
         self._refresh_bpm_offset_dialog()
+        self._retranslate_download()
+
+    def _retranslate_download(self):
+        """刷新下载页静态文案与列表行（语言切换时调用）。"""
+        self.dl_back_btn.configure(text=self.t("dl_back"))
+        self.dl_title_lbl.configure(text=self.t("dl_title"))
+        self.dl_sub_lbl.configure(text=self.t("dl_subtitle"))
+        self.dl_link_lbl.configure(text=self.t("dl_link_label"))
+        self.dl_link_hint_lbl.configure(text=self.t("dl_link_hint"))
+        self.dl_folder_lbl.configure(text=self.t("dl_folder_label"))
+        self.dl_browse_btn.configure(text=self.t("dl_browse"))
+        self.dl_open_folder_btn.configure(text=self.t("dl_open_folder"))
+        self.dl_cookie_lbl.configure(text=self.t("dl_cookie_label"))
+        self.dl_cookie_hint_lbl.configure(text=self.t("dl_cookie_hint"))
+        self.dl_quality_lbl.configure(text=self.t("dl_quality_hint"))
+        self.dl_list_title_lbl.configure(text=self.t("dl_list_title"))
+        self.dl_preview_btn.configure(text=self.t("dl_preview"))
+        self.dl_stop_preview_btn.configure(text=self.t("dl_stop_preview"))
+        self._set_columns(self.dl_tree, (
+            "dl_col_index", "dl_col_song", "dl_col_artist", "dl_col_status", "dl_col_progress",
+        ))
+        for iid in self.dl_order:
+            self._render_dl_row(iid)
+        self._refresh_dl_action_button()
+        self._refresh_dl_count()
+        self._refresh_dl_detail()
+        self._refresh_dl_preview_label()
+        self._refresh_dl_preview_buttons()
+        self._draw_download_tool_button()
 
     def _set_columns(self, tree: ttk.Treeview, keys) -> None:
         for col, key in zip(tree["columns"], keys):
@@ -603,6 +722,9 @@ class App:
         s.map("Vertical.TScrollbar", background=[("active", muted)])
         s.configure("Horizontal.TScrollbar", background=border, troughcolor=bg,
                     bordercolor=bg, arrowcolor=muted, relief="flat", width=10)
+        s.configure("Dl.Horizontal.TProgressbar", troughcolor=alt, background=p["accent"],
+                    bordercolor=border, lightcolor=p["accent"], darkcolor=p["accent"],
+                    thickness=8)
 
         s.configure("Card.TLabelframe", background=surface, bordercolor=border,
                     relief="solid", borderwidth=1, labelmargins=(12, 2))
@@ -618,6 +740,7 @@ class App:
         self.ups_canvas.configure(bg=p["chart_bg"],
                                   highlightbackground=border, highlightthickness=1)
         self._style_bpm_view()
+        self._draw_download_tool_button()
 
         self._update_env_indicator()
         self._refresh_theme_button()
@@ -637,8 +760,14 @@ class App:
             "cv_ok": p["success_bg"],
             "cv_fail": p["danger_bg"],
             "cv_skip": p["warning_bg"],
+            "dl_done": p["success_bg"],
+            "dl_fail": p["danger_bg"],
+            "dl_trial": p["warning_bg"],
+            "dl_skip": p["warning_bg"],
+            "dl_cancel": p["surface_alt"],
         }
-        for tree in (self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree):
+        trees = [self.files_tree, self.ups_tree, self.comp_tree, self.conv_tree, self.dl_tree]
+        for tree in trees:
             for name, bg in specs.items():
                 tree.tag_configure(name, background=bg)
 
@@ -723,7 +852,7 @@ class App:
 
     # ------------------------------------------------------------------ 顶部工具栏
     def _build_toolbar(self):
-        card = ttk.Frame(self.root, style="Card.TFrame", relief="solid", borderwidth=1)
+        card = ttk.Frame(self.main_page, style="Card.TFrame", relief="solid", borderwidth=1)
         card.pack(fill="x", padx=12, pady=(4, 8))
         bar = ttk.Frame(card, style="Card.TFrame", padding=(10, 8))
         bar.pack(fill="x")
@@ -739,10 +868,50 @@ class App:
         self.clear_btn.pack(side="left", padx=(8, 0))
         self.check_btn = ttk.Button(bar, text=self.t("btn_check"), style="Accent.TButton", command=self.on_check)
         self.check_btn.pack(side="left", padx=(18, 0))
+        self.download_tool_canvas = tk.Canvas(
+            bar, height=36, width=210, highlightthickness=0, bd=0, cursor="hand2",
+        )
+        self.download_tool_canvas.pack(side="right")
+        self.download_tool_canvas.bind("<Button-1>", lambda _e: self.show_download_page())
+        self.download_tool_canvas.bind("<Enter>", self._on_dl_btn_enter)
+        self.download_tool_canvas.bind("<Leave>", self._on_dl_btn_leave)
+
+    def _on_dl_btn_enter(self, _event):
+        self._dl_btn_hover = True
+        self._draw_download_tool_button()
+
+    def _on_dl_btn_leave(self, _event):
+        self._dl_btn_hover = False
+        self._draw_download_tool_button()
+
+    def _draw_download_tool_button(self):
+        """工具栏蓝→紫渐变按钮：Canvas 逐列绘制渐变色并叠加白色文字。"""
+        canvas = getattr(self, "download_tool_canvas", None)
+        if canvas is None:
+            return
+        p = self.p
+        text = self.t("btn_download_tool")
+        font = tkfont.Font(family=self.family, size=10, weight="bold")
+        try:
+            width = max(190, font.measure(text) + 40)
+            height = 36
+            canvas.configure(width=width, height=height, bg=p["surface"])
+            canvas.delete("all")
+            c1, c2 = p["grad_start"], p["grad_end"]
+            if self._dl_btn_hover:
+                c1 = _mix_hex(c1, "#FFFFFF", 0.16)
+                c2 = _mix_hex(c2, "#FFFFFF", 0.16)
+            for x in range(width):
+                color = _mix_hex(c1, c2, x / max(1, width - 1))
+                canvas.create_line(x, 0, x, height, fill=color)
+            canvas.create_text(width // 2, height // 2, text=text, fill="#FFFFFF",
+                               font=(self.family, 10, "bold"))
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ 文件列表
     def _build_file_list(self):
-        card = ttk.Frame(self.root, style="Card.TFrame", relief="solid", borderwidth=1)
+        card = ttk.Frame(self.main_page, style="Card.TFrame", relief="solid", borderwidth=1)
         card.pack(fill="x", padx=12, pady=(0, 8))
         self.files_card = card
 
@@ -874,7 +1043,7 @@ class App:
 
     # ------------------------------------------------------------------ 四个板块
     def _build_notebook(self):
-        self.notebook = ttk.Notebook(self.root)
+        self.notebook = ttk.Notebook(self.main_page)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 2))
 
         self._build_upsample_tab()
@@ -1052,6 +1221,782 @@ class App:
         self.bpm_canvas.bind("<Configure>", self._on_bpm_canvas_configure)
         self.bpm_canvas.bind("<MouseWheel>", self._on_bpm_mousewheel)
         self.bpm_list.bind("<MouseWheel>", self._on_bpm_mousewheel)
+
+    # ------------------------------------------------------------------ 音频下载工具页面
+    def show_download_page(self):
+        """切换到音频下载工具页：隐藏主界面内容，保留顶部标题与底部状态栏。"""
+        if self.page == "download":
+            return
+        self.main_page.pack_forget()
+        self.download_page.pack(fill="both", expand=True, padx=12, pady=(0, 2))
+        self.page = "download"
+        self._refresh_dl_detail()
+        self._refresh_dl_preview_buttons()
+
+    def show_main_page(self):
+        """从下载工具返回主界面，保留文件列表与正在进行的下载任务。"""
+        if self.page == "main":
+            return
+        self.download_page.pack_forget()
+        self.main_page.pack(fill="both", expand=True)
+        self.page = "main"
+
+    def _build_download_page(self):
+        page = ttk.Frame(self.root, style="TFrame")
+        self.download_page = page
+
+        top = ttk.Frame(page, style="TFrame")
+        top.pack(fill="x", pady=(2, 8))
+        self.dl_back_btn = ttk.Button(top, text=self.t("dl_back"), style="TButton",
+                                      command=self.show_main_page)
+        self.dl_back_btn.pack(side="left")
+        self.dl_title_lbl = ttk.Label(top, text=self.t("dl_title"), style="Title.TLabel")
+        self.dl_title_lbl.pack(side="left", padx=(12, 0))
+        self.dl_sub_lbl = ttk.Label(top, text=self.t("dl_subtitle"), style="Sub.TLabel")
+        self.dl_sub_lbl.pack(side="left", padx=(12, 0), pady=(5, 0))
+
+        card = ttk.Frame(page, style="Card.TFrame", relief="solid", borderwidth=1)
+        card.pack(fill="x", pady=(0, 8))
+        inner = ttk.Frame(card, style="Card.TFrame", padding=(12, 10))
+        inner.pack(fill="x")
+
+        link_row = ttk.Frame(inner, style="Card.TFrame")
+        link_row.pack(fill="x")
+        self.dl_link_lbl = ttk.Label(link_row, text=self.t("dl_link_label"),
+                                     style="Card.TLabel", width=13, anchor="w")
+        self.dl_link_lbl.pack(side="left")
+        self.dl_link_var = tk.StringVar(value="")
+        self.dl_link_entry = ttk.Entry(link_row, textvariable=self.dl_link_var)
+        self.dl_link_entry.pack(side="left", fill="x", expand=True)
+        self.dl_link_hint_lbl = ttk.Label(inner, text=self.t("dl_link_hint"), style="CardSub.TLabel")
+        self.dl_link_hint_lbl.pack(anchor="w", padx=(110, 0), pady=(2, 6))
+
+        folder_row = ttk.Frame(inner, style="Card.TFrame")
+        folder_row.pack(fill="x")
+        self.dl_folder_lbl = ttk.Label(folder_row, text=self.t("dl_folder_label"),
+                                       style="Card.TLabel", width=13, anchor="w")
+        self.dl_folder_lbl.pack(side="left")
+        initial_dir = load_saved_download_dir() or str(default_download_dir())
+        self.dl_out_var = tk.StringVar(value=initial_dir)
+        self.dl_out_entry = ttk.Entry(folder_row, textvariable=self.dl_out_var)
+        self.dl_out_entry.pack(side="left", fill="x", expand=True)
+        self.dl_browse_btn = ttk.Button(folder_row, text=self.t("dl_browse"), style="TButton",
+                                        command=self._browse_download_folder)
+        self.dl_browse_btn.pack(side="left", padx=(6, 0))
+        self.dl_open_folder_btn = ttk.Button(folder_row, text=self.t("dl_open_folder"), style="TButton",
+                                             command=self._open_download_folder)
+        self.dl_open_folder_btn.pack(side="left", padx=(6, 0))
+
+        cookie_row = ttk.Frame(inner, style="Card.TFrame")
+        cookie_row.pack(fill="x", pady=(8, 0))
+        self.dl_cookie_lbl = ttk.Label(cookie_row, text=self.t("dl_cookie_label"),
+                                       style="Card.TLabel", width=13, anchor="w")
+        self.dl_cookie_lbl.pack(side="left")
+        self.dl_cookie_var = tk.StringVar(value="")
+        self.dl_cookie_entry = ttk.Entry(cookie_row, textvariable=self.dl_cookie_var)
+        self.dl_cookie_entry.pack(side="left", fill="x", expand=True)
+        self.dl_cookie_hint_lbl = ttk.Label(inner, text=self.t("dl_cookie_hint"), style="CardSub.TLabel")
+        self.dl_cookie_hint_lbl.pack(anchor="w", padx=(110, 0), pady=(2, 6))
+
+        act_row = ttk.Frame(inner, style="Card.TFrame")
+        act_row.pack(fill="x", pady=(2, 8))
+        self.dl_quality_lbl = ttk.Label(act_row, text=self.t("dl_quality_hint"), style="CardSub.TLabel")
+        self.dl_quality_lbl.pack(side="left")
+        self.dl_action_btn = ttk.Button(act_row, text=self.t("dl_start"), style="Accent.TButton",
+                                        command=self._on_dl_action)
+        self.dl_action_btn.pack(side="right")
+
+        prog_row = ttk.Frame(inner, style="Card.TFrame")
+        prog_row.pack(fill="x")
+        self.dl_progress_var = tk.DoubleVar(value=0.0)
+        self.dl_progress = ttk.Progressbar(prog_row, style="Dl.Horizontal.TProgressbar",
+                                           orient="horizontal", mode="determinate",
+                                           maximum=100, variable=self.dl_progress_var)
+        self.dl_progress.pack(side="left", fill="x", expand=True)
+        self.dl_overall_var = tk.StringVar(value="")
+        self.dl_overall_lbl = ttk.Label(prog_row, textvariable=self.dl_overall_var,
+                                        style="CardSub.TLabel", width=10, anchor="e")
+        self.dl_overall_lbl.pack(side="right", padx=(8, 0))
+
+        songs = ttk.Frame(page, style="Card.TFrame", relief="solid", borderwidth=1)
+        songs.pack(fill="both", expand=True)
+        head = ttk.Frame(songs, style="Card.TFrame", padding=(10, 8, 10, 4))
+        head.pack(fill="x")
+        self.dl_list_title_lbl = ttk.Label(head, text=self.t("dl_list_title"), style="Section.TLabel")
+        self.dl_list_title_lbl.pack(side="left")
+        self.dl_count_var = tk.StringVar(value=self.t("dl_count", n=0, created=0, failed=0, skipped=0))
+        self.dl_count_lbl = ttk.Label(head, textvariable=self.dl_count_var, style="CardSub.TLabel")
+        self.dl_count_lbl.pack(side="left", padx=(10, 0))
+        self.dl_stop_preview_btn = ttk.Button(head, text=self.t("dl_stop_preview"),
+                                              style="Small.TButton", command=self._stop_preview_clicked)
+        self.dl_stop_preview_btn.pack(side="right")
+        self.dl_preview_btn = ttk.Button(head, text=self.t("dl_preview"),
+                                         style="Small.TButton", command=self._preview_selected)
+        self.dl_preview_btn.pack(side="right", padx=(0, 6))
+        self.dl_preview_lbl = ttk.Label(songs, text=self.t("dl_preview_idle"), style="CardSub.TLabel")
+        self.dl_preview_lbl.pack(anchor="w", padx=12, pady=(0, 4))
+
+        body = ttk.Frame(songs, style="Card.TFrame", padding=(10, 0, 10, 6))
+        body.pack(fill="both", expand=True)
+        cols = ("dl_col_index", "dl_col_song", "dl_col_artist", "dl_col_status", "dl_col_progress")
+        self.dl_tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse",
+                                    height=12)
+        for c, w, anchor in zip(cols, (60, 380, 220, 130, 110),
+                                ("center", "w", "w", "center", "center")):
+            self.dl_tree.heading(c, text=self.t(c))
+            self.dl_tree.column(c, width=w, anchor=anchor)
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.dl_tree.yview)
+        self.dl_tree.configure(yscrollcommand=vsb.set)
+        self.dl_tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.dl_tree.bind("<<TreeviewSelect>>", self._on_dl_select)
+        self.dl_tree.bind("<Double-1>", self._on_dl_double_click)
+
+        self.dl_detail_lbl = ttk.Label(songs, text=self.t("dl_detail_idle"), style="CardSub.TLabel")
+        self.dl_detail_lbl.pack(anchor="w", padx=12, pady=(0, 8))
+
+    # ------------------------------------------------------------------ 下载任务
+    def _on_dl_action(self):
+        if self.dl_running:
+            self._cancel_download()
+        else:
+            self._start_download()
+
+    def _start_download(self):
+        if self.dl_running:
+            return
+        link = self.dl_link_var.get().strip()
+        if not link:
+            messagebox.showinfo(self.t("dl_title"), self.t("dl_err_empty_link"), parent=self.root)
+            return
+        folder_text = self.dl_out_var.get().strip()
+        if not folder_text:
+            messagebox.showinfo(self.t("dl_title"), self.t("dl_err_folder"), parent=self.root)
+            return
+        folder = Path(folder_text).expanduser()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not folder.is_dir():
+                raise OSError("not a directory")
+        except OSError:
+            messagebox.showinfo(self.t("dl_title"), self.t("dl_err_folder"), parent=self.root)
+            return
+        save_download_dir(str(folder))
+
+        self._stop_preview(update_state=False)
+        self._set_preview_state("dl_preview_idle")
+        self.dl_items.clear()
+        self.dl_order.clear()
+        self.dl_tree.delete(*self.dl_tree.get_children())
+        self.dl_progress_var.set(0.0)
+        self.dl_overall_var.set("")
+        self._dl_total = 0
+        self._dl_done = 0
+        self._dl_ok = 0
+        self._dl_failed = 0
+        self._dl_skipped = 0
+        self._dl_preparing = True
+        event = threading.Event()
+        self._dl_cancel_event = event
+        self.dl_running = True
+        cookie = netease.parse_cookie(self.dl_cookie_var.get())
+        self._set_dl_controls(True)
+        self._refresh_dl_action_button()
+        self._refresh_dl_count()
+        self._refresh_dl_detail()
+        self._refresh_dl_preview_buttons()
+        try:
+            self.dl_progress.configure(mode="indeterminate")
+            self.dl_progress.start(12)
+        except tk.TclError:
+            pass
+        self.set_status("status_dl_preparing")
+        threading.Thread(
+            target=self._dl_prepare_worker,
+            args=(link, folder, cookie, event),
+            daemon=True,
+        ).start()
+
+    def _cancel_download(self):
+        if not self.dl_running or self._dl_cancel_event is None:
+            return
+        if self._dl_cancel_event.is_set():
+            return
+        self._dl_cancel_event.set()
+        self._refresh_dl_action_button()
+        self.set_status("status_dl_cancelling")
+
+    def _dl_prepare_worker(self, link: str, folder: Path, cookie: dict, event: threading.Event):
+        client = None
+        try:
+            if event.is_set():
+                raise netease.NeteaseError("cancelled")
+            share = netease.parse_share_link(link)
+            if event.is_set():
+                raise netease.NeteaseError("cancelled")
+            client = netease.NeteaseClient(cookie=cookie)
+            if share.kind == "playlist":
+                info = client.fetch_playlist(share.id)
+                tracks = info.tracks
+                name = info.name
+                kind = "playlist"
+            else:
+                track = client.fetch_song(share.id)
+                tracks = [track]
+                name = ""
+                kind = "song"
+            self.post("dl_prepared", "", {
+                "kind": kind, "name": name, "tracks": tracks,
+                "folder": str(folder), "cookie": cookie,
+            })
+        except netease.NeteaseError as exc:
+            self.post("dl_prepare_error", "", {"code": exc.code, "detail": exc.detail})
+        except Exception as exc:  # noqa: BLE001
+            self.post("dl_prepare_error", "", {"code": "unknown", "detail": str(exc)})
+        finally:
+            if client is not None:
+                client.close()
+
+    def _handle_dl_prepared(self, payload: dict):
+        if not self.dl_running:
+            return
+        event = self._dl_cancel_event
+        if event is not None and event.is_set():
+            self._finish_download(cancelled=True)
+            return
+        self._dl_preparing = False
+        self._dl_progress_stop()
+        try:
+            self.dl_progress.configure(mode="determinate")
+        except tk.TclError:
+            pass
+        self.dl_progress_var.set(0.0)
+        tracks = list(payload.get("tracks") or [])
+        if not tracks:
+            self._finish_download(cancelled=False)
+            messagebox.showinfo(self.t("dl_title"), self.t("dl_msg_playlist_empty"), parent=self.root)
+            return
+
+        for idx, track in enumerate(tracks, 1):
+            iid = f"dl-{idx}"
+            self.dl_items[iid] = {
+                "index": idx,
+                "track": track,
+                "state": "pending",
+                "progress": 0.0,
+                "downloaded": 0,
+                "total": 0,
+                "path": None,
+                "code": "",
+                "detail": "",
+            }
+            self.dl_order.append(iid)
+            self._insert_row(self.dl_tree, iid, self._dl_row_values(iid))
+            self._render_dl_row(iid)
+        self._dl_total = len(self.dl_order)
+        self._refresh_dl_count()
+        self._refresh_dl_overall()
+        if payload.get("kind") == "playlist":
+            self.set_status("status_dl_loaded", name=payload.get("name") or "", n=self._dl_total)
+        else:
+            self.set_status("status_dl_progress", done=0, total=self._dl_total,
+                            created=0, failed=0, skipped=0)
+
+        job_queue: "queue.Queue[tuple[str, netease.Track]]" = queue.Queue()
+        for iid in self.dl_order:
+            job_queue.put((iid, self.dl_items[iid]["track"]))
+        reserved: set[Path] = set()
+        reserved_lock = threading.Lock()
+        folder = Path(payload["folder"])
+        cookie = payload.get("cookie") or {}
+        workers = min(4, self._dl_total)
+        for _ in range(workers):
+            threading.Thread(
+                target=self._dl_worker,
+                args=(job_queue, folder, cookie, event, reserved, reserved_lock),
+                daemon=True,
+            ).start()
+
+    def _handle_dl_prepare_error(self, payload: dict):
+        if not self.dl_running:
+            return
+        event = self._dl_cancel_event
+        if event is not None and event.is_set():
+            self._finish_download(cancelled=True)
+            return
+        self._dl_preparing = False
+        self._dl_progress_stop()
+        try:
+            self.dl_progress.configure(mode="determinate")
+        except tk.TclError:
+            pass
+        self.dl_running = False
+        self._dl_cancel_event = None
+        self._set_dl_controls(False)
+        self._refresh_dl_action_button()
+        msg = self._dl_error_text(payload.get("code") or "unknown", payload.get("detail") or "")
+        self.set_status("status_dl_prepare_failed")
+        messagebox.showwarning(self.t("dl_title"), msg, parent=self.root)
+
+    def _dl_worker(self, jobs: "queue.Queue[tuple[str, netease.Track]]", folder: Path,
+                  cookie: dict, event: threading.Event, reserved: set[Path],
+                  reserved_lock: threading.Lock):
+        client = netease.NeteaseClient(cookie=cookie)
+        try:
+            while True:
+                try:
+                    iid, track = jobs.get_nowait()
+                except queue.Empty:
+                    return
+                if event.is_set():
+                    self.post("dl_track_done", iid, {
+                        "state": "cancelled", "path": "", "trial": False,
+                        "code": "cancelled", "detail": "",
+                    })
+                    continue
+                self.post("dl_track_state", iid, {"state": "fetching"})
+                last_post = {"time": 0.0, "pct": -1}
+
+                def on_progress(downloaded: int, total: int, _iid=iid) -> None:
+                    now = time.monotonic()
+                    pct = int(downloaded * 100 / total) if total else -1
+                    if now - last_post["time"] >= 0.1 or (total and pct != last_post["pct"]):
+                        last_post["time"] = now
+                        last_post["pct"] = pct
+                        self.post("dl_progress", _iid, {"done": downloaded, "total": total})
+
+                try:
+                    result = None
+                    for attempt in range(3):
+                        if event.is_set():
+                            raise netease.NeteaseError("cancelled")
+                        try:
+                            result = netease.download_track(
+                                track, folder, client, level="hires",
+                                progress_cb=on_progress, cancel_event=event,
+                                reserved=reserved, lock=reserved_lock,
+                            )
+                            break
+                        except netease.NeteaseError as exc:
+                            if (exc.code in ("network", "http", "api") and attempt < 2
+                                    and not event.is_set()):
+                                if event.wait(0.8 * (attempt + 1)):
+                                    raise netease.NeteaseError("cancelled") from exc
+                                continue
+                            raise
+                    if result is None:
+                        raise netease.NeteaseError("network", "no result")
+                    state = "trial" if result.song.trial else "done"
+                    self.post("dl_track_done", iid, {
+                        "state": state, "path": str(result.path),
+                        "trial": result.song.trial, "code": "", "detail": "",
+                    })
+                except netease.NeteaseError as exc:
+                    if exc.code == "cancelled" or event.is_set():
+                        state = "cancelled"
+                    elif exc.code == "no_url":
+                        state = "skipped"
+                    else:
+                        state = "failed"
+                    self.post("dl_track_done", iid, {
+                        "state": state, "path": "", "trial": False,
+                        "code": exc.code, "detail": exc.detail,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    self.post("dl_track_done", iid, {
+                        "state": "failed", "path": "", "trial": False,
+                        "code": "unknown", "detail": str(exc),
+                    })
+        finally:
+            client.close()
+
+    def _handle_dl_track_state(self, iid: str, payload: dict):
+        item = self.dl_items.get(iid)
+        if item is None or item["state"] not in DL_ACTIVE_STATES:
+            return
+        item["state"] = payload.get("state") or "pending"
+        self._render_dl_row(iid)
+        if self._selected_dl_iid() == iid:
+            self._refresh_dl_detail()
+
+    def _handle_dl_progress(self, iid: str, payload: dict):
+        item = self.dl_items.get(iid)
+        if item is None or item["state"] not in DL_ACTIVE_STATES:
+            return
+        downloaded = int(payload.get("done") or 0)
+        total = int(payload.get("total") or 0)
+        item["state"] = "downloading"
+        item["downloaded"] = downloaded
+        item["total"] = total
+        item["progress"] = min(100.0, downloaded * 100.0 / total) if total > 0 else 0.0
+        self._render_dl_row(iid)
+        self._refresh_dl_overall()
+        if self._selected_dl_iid() == iid:
+            self._refresh_dl_detail()
+
+    def _handle_dl_track_done(self, iid: str, payload: dict):
+        item = self.dl_items.get(iid)
+        if item is None:
+            return
+        state = payload.get("state") or "failed"
+        item["state"] = state
+        item["code"] = payload.get("code") or ""
+        item["detail"] = payload.get("detail") or ""
+        if payload.get("path"):
+            item["path"] = Path(payload["path"])
+        if state in DL_DONE_STATES:
+            item["progress"] = 100.0
+            self._dl_ok += 1
+        elif state in ("skipped", "cancelled"):
+            self._dl_skipped += 1
+        else:
+            self._dl_failed += 1
+        self._dl_done += 1
+        self._render_dl_row(iid)
+        self._refresh_dl_count()
+        self._refresh_dl_overall()
+        if self._selected_dl_iid() == iid:
+            self._refresh_dl_detail()
+            self._refresh_dl_preview_buttons()
+        event = self._dl_cancel_event
+        cancelled = bool(event is not None and event.is_set())
+        if self._dl_done >= self._dl_total:
+            self._finish_download(cancelled=cancelled)
+        elif not cancelled:
+            self.set_status("status_dl_progress", done=self._dl_done, total=self._dl_total,
+                            created=self._dl_ok, failed=self._dl_failed, skipped=self._dl_skipped)
+
+    def _finish_download(self, cancelled: bool = False):
+        event = self._dl_cancel_event
+        cancelled = cancelled or bool(event is not None and event.is_set())
+        self._dl_progress_stop()
+        try:
+            self.dl_progress.configure(mode="determinate")
+        except tk.TclError:
+            pass
+        self.dl_running = False
+        self._dl_preparing = False
+        self._dl_cancel_event = None
+        self._set_dl_controls(False)
+        self._refresh_dl_action_button()
+        self._refresh_dl_count()
+        self._refresh_dl_overall()
+        self._refresh_dl_detail()
+        self._refresh_dl_preview_buttons()
+        key = "status_dl_cancelled" if cancelled else "status_dl_done"
+        self.set_status(key, created=self._dl_ok, failed=self._dl_failed, skipped=self._dl_skipped)
+
+    def _dl_progress_stop(self):
+        try:
+            self.dl_progress.stop()
+        except tk.TclError:
+            pass
+
+    def _set_dl_controls(self, locked: bool):
+        state = "disabled" if locked else "normal"
+        for w in (self.dl_link_entry, self.dl_out_entry, self.dl_browse_btn,
+                  self.dl_cookie_entry):
+            w.configure(state=state)
+
+    def _refresh_dl_action_button(self):
+        btn = getattr(self, "dl_action_btn", None)
+        if btn is None:
+            return
+        event = self._dl_cancel_event
+        if self.dl_running:
+            cancelling = event is not None and event.is_set()
+            btn.configure(text=self.t("dl_cancelling" if cancelling else "dl_cancel"),
+                          state="disabled" if cancelling else "normal")
+        else:
+            btn.configure(text=self.t("dl_start"), state="normal")
+
+    def _refresh_dl_count(self):
+        if not hasattr(self, "dl_count_var"):
+            return
+        self.dl_count_var.set(self.t(
+            "dl_count", n=len(self.dl_order), created=self._dl_ok,
+            failed=self._dl_failed, skipped=self._dl_skipped,
+        ))
+
+    def _refresh_dl_overall(self):
+        if not hasattr(self, "dl_overall_var"):
+            return
+        total = self._dl_total
+        if total <= 0:
+            self.dl_overall_var.set("")
+            if not self.dl_running:
+                self.dl_progress_var.set(0.0)
+            return
+        total_pct = 0.0
+        for iid in self.dl_order:
+            item = self.dl_items.get(iid)
+            if not item:
+                continue
+            state = item["state"]
+            if state in DL_DONE_STATES or state in ("failed", "skipped", "cancelled"):
+                total_pct += 100.0
+            elif state == "downloading":
+                total_pct += max(0.0, min(100.0, float(item.get("progress") or 0.0)))
+        self.dl_progress_var.set(total_pct / total)
+        self.dl_overall_var.set(f"{self._dl_done}/{total}")
+
+    def _dl_error_text(self, code: str, detail: str = "") -> str:
+        key = DL_ERROR_KEYS.get(code, "dl_err_unknown")
+        if key == "dl_err_unknown" and not detail:
+            detail = code
+        return self.t(key, detail=detail)
+
+    def _dl_row_values(self, iid: str):
+        item = self.dl_items[iid]
+        track = item["track"]
+        state = item["state"]
+        if state in DL_DONE_STATES:
+            progress = "100%"
+        elif state == "downloading":
+            if item["total"] > 0:
+                progress = f"{item['progress']:.0f}%"
+            elif item["downloaded"] > 0:
+                progress = _fmt_size(item["downloaded"])
+            else:
+                progress = "…"
+        else:
+            progress = "—"
+        return (
+            str(item["index"]),
+            track.name,
+            track.artists or "—",
+            self.t("dl_state_" + state),
+            progress,
+        )
+
+    def _dl_row_tags(self, iid: str):
+        item = self.dl_items[iid]
+        state = item["state"]
+        special = {
+            "done": ("dl_done",),
+            "trial": ("dl_trial",),
+            "failed": ("dl_fail",),
+            "skipped": ("dl_skip",),
+            "cancelled": ("dl_cancel",),
+        }.get(state)
+        if special is not None:
+            return special
+        return ("odd",) if (item["index"] - 1) % 2 else ("even",)
+
+    def _render_dl_row(self, iid: str):
+        if iid not in self.dl_items or not self.dl_tree.exists(iid):
+            return
+        self.dl_tree.item(iid, values=self._dl_row_values(iid), tags=self._dl_row_tags(iid))
+
+    def _selected_dl_iid(self) -> str | None:
+        sel = self.dl_tree.selection() if hasattr(self, "dl_tree") else ()
+        return sel[0] if sel else None
+
+    def _on_dl_select(self, _event=None):
+        self._refresh_dl_detail()
+        self._refresh_dl_preview_buttons()
+
+    def _on_dl_double_click(self, event):
+        if not hasattr(self, "dl_tree"):
+            return
+        if self.dl_tree.identify_region(event.x, event.y) != "cell":
+            return
+        self._preview_selected()
+
+    def _refresh_dl_detail(self):
+        lbl = getattr(self, "dl_detail_lbl", None)
+        if lbl is None:
+            return
+        iid = self._selected_dl_iid()
+        if iid is None or iid not in self.dl_items:
+            lbl.configure(text=self.t("dl_detail_idle"))
+            return
+        item = self.dl_items[iid]
+        state = item["state"]
+        if state == "done":
+            lbl.configure(text=self.t("dl_detail_saved", path=item.get("path") or ""))
+        elif state == "trial":
+            lbl.configure(text=self.t("dl_detail_trial", path=item.get("path") or ""))
+        elif state == "failed":
+            msg = self._dl_error_text(item.get("code") or "unknown", item.get("detail") or "")
+            lbl.configure(text=self.t("dl_detail_error", msg=msg))
+        elif state == "skipped":
+            msg = self._dl_error_text(item.get("code") or "no_url", item.get("detail") or "")
+            lbl.configure(text=self.t("dl_detail_skipped", msg=msg))
+        elif state == "cancelled":
+            lbl.configure(text=self.t("dl_detail_cancelled"))
+        else:
+            lbl.configure(text=self.t("dl_state_" + state))
+
+    def _browse_download_folder(self):
+        if self.dl_running:
+            return
+        current = self.dl_out_var.get().strip()
+        kwargs = {"parent": self.root, "title": self.t("dlg_choose_out")}
+        try:
+            if current and Path(current).expanduser().is_dir():
+                kwargs["initialdir"] = str(Path(current).expanduser())
+        except OSError:
+            pass
+        folder = filedialog.askdirectory(**kwargs)
+        if folder:
+            self.dl_out_var.set(folder)
+            save_download_dir(folder)
+
+    def _open_download_folder(self):
+        entry = self.dl_out_var.get().strip()
+        if not entry:
+            messagebox.showinfo(self.t("dlg_out_title"), self.t("dlg_out_none"), parent=self.root)
+            return
+        p = Path(entry).expanduser()
+        if not p.exists():
+            messagebox.showinfo(self.t("dlg_out_title"), self.t("dlg_out_missing", p=p), parent=self.root)
+            return
+        _open_path(p, self.t("dlg_open_failed"))
+
+    # ------------------------------------------------------------------ 下载后预览
+    def _set_preview_state(self, key: str, **kwargs):
+        self._preview_state = (key, kwargs)
+        self._refresh_dl_preview_label()
+
+    def _refresh_dl_preview_label(self):
+        lbl = getattr(self, "dl_preview_lbl", None)
+        if lbl is None:
+            return
+        key, kwargs = self._preview_state
+        lbl.configure(text=self.t(key, **kwargs))
+
+    def _refresh_dl_preview_buttons(self):
+        preview_btn = getattr(self, "dl_preview_btn", None)
+        stop_btn = getattr(self, "dl_stop_preview_btn", None)
+        if preview_btn is None or stop_btn is None:
+            return
+        can_preview = False
+        iid = self._selected_dl_iid()
+        if iid is not None and iid in self.dl_items:
+            item = self.dl_items[iid]
+            path = item.get("path")
+            can_preview = (item["state"] in DL_DONE_STATES
+                           and isinstance(path, Path) and path.is_file())
+        preview_btn.configure(state="normal" if can_preview else "disabled")
+        active = (self._preview_preparing_token is not None
+                  or self._preview_playing_token is not None)
+        stop_btn.configure(state="normal" if active else "disabled")
+
+    def _preview_selected(self):
+        iid = self._selected_dl_iid()
+        if iid is None or iid not in self.dl_items:
+            return
+        item = self.dl_items[iid]
+        if item["state"] not in DL_DONE_STATES:
+            return
+        path = item.get("path")
+        if not isinstance(path, Path) or not path.is_file():
+            self._stop_preview(update_state=False)
+            self._set_preview_state("dl_preview_failed",
+                                    msg=self._dl_error_text("missing"))
+            self._refresh_dl_preview_buttons()
+            return
+        self._stop_preview(update_state=False)
+        self._preview_token += 1
+        token = self._preview_token
+        self._preview_preparing_token = token
+        self._preview_playing_iid = iid
+        self._set_preview_state("dl_preview_preparing", name=item["track"].name)
+        self._refresh_dl_preview_buttons()
+        threading.Thread(
+            target=self._preview_worker,
+            args=(token, iid, path),
+            daemon=True,
+        ).start()
+
+    def _preview_worker(self, token: int, iid: str, path: Path):
+        try:
+            wav, duration = self.preview.prepare(path)
+            self.post("dl_preview_ready", token, {
+                "wav": str(wav), "duration": duration, "iid": iid,
+            })
+        except audio_preview.PreviewError as exc:
+            self.post("dl_preview_error", token, {"code": exc.code, "detail": exc.detail})
+        except Exception as exc:  # noqa: BLE001
+            self.post("dl_preview_error", token, {"code": "unknown", "detail": str(exc)})
+
+    def _handle_preview_ready(self, token: int, payload: dict):
+        if token != self._preview_token or self._preview_preparing_token != token:
+            return
+        iid = payload.get("iid")
+        item = self.dl_items.get(iid) if iid else None
+        name = item["track"].name if item else ""
+        try:
+            self.preview.play(Path(payload["wav"]))
+        except audio_preview.PreviewError as exc:
+            self._preview_preparing_token = None
+            self._preview_playing_token = None
+            self._preview_playing_iid = None
+            if exc.code == "unsupported":
+                self._set_preview_state("dl_preview_unsupported")
+            else:
+                self._set_preview_state("dl_preview_failed",
+                                        msg=self._dl_error_text("unknown", exc.detail or str(exc)))
+            self._refresh_dl_preview_buttons()
+            return
+        self._preview_preparing_token = None
+        self._preview_playing_token = token
+        self._preview_playing_iid = iid
+        self._set_preview_state("dl_preview_playing", name=name)
+        self._refresh_dl_preview_buttons()
+        try:
+            duration = float(payload.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration > 0:
+            ms = max(200, int(duration * 1000) + 300)
+            self._preview_after = self.root.after(
+                ms, lambda t=token: self._on_preview_timer(t))
+
+    def _handle_preview_error(self, token: int, payload: dict):
+        if token != self._preview_token or self._preview_preparing_token != token:
+            return
+        self._preview_preparing_token = None
+        self._preview_playing_token = None
+        self._preview_playing_iid = None
+        code = payload.get("code") or "unknown"
+        if code == "unsupported":
+            self._set_preview_state("dl_preview_unsupported")
+        else:
+            msg = self._dl_error_text(code, payload.get("detail") or "")
+            self._set_preview_state("dl_preview_failed", msg=msg)
+        self._refresh_dl_preview_buttons()
+
+    def _on_preview_timer(self, token: int):
+        self._preview_after = None
+        if token != self._preview_playing_token:
+            return
+        self._preview_token += 1
+        self._preview_playing_token = None
+        self._preview_playing_iid = None
+        self.preview.stop()
+        self._set_preview_state("dl_preview_stopped")
+        self._refresh_dl_preview_buttons()
+
+    def _stop_preview(self, update_state: bool = True):
+        if self._preview_after is not None:
+            try:
+                self.root.after_cancel(self._preview_after)
+            except tk.TclError:
+                pass
+            self._preview_after = None
+        self._preview_token += 1
+        self._preview_preparing_token = None
+        self._preview_playing_token = None
+        self._preview_playing_iid = None
+        self.preview.stop()
+        if update_state:
+            self._set_preview_state("dl_preview_stopped")
+            self._refresh_dl_preview_buttons()
+
+    def _stop_preview_clicked(self):
+        self._stop_preview(update_state=True)
 
     # ------------------------------------------------------------------ 添加/清空
     def add_files(self):
@@ -2050,8 +2995,26 @@ class App:
             self._handle_convert(iid, payload["result"])
         elif tag == "bpm":
             self._handle_bpm(iid, payload)
+        elif tag == "dl_prepared":
+            self._handle_dl_prepared(payload)
+        elif tag == "dl_prepare_error":
+            self._handle_dl_prepare_error(payload)
+        elif tag == "dl_track_state":
+            self._handle_dl_track_state(iid, payload)
+        elif tag == "dl_progress":
+            self._handle_dl_progress(iid, payload)
+        elif tag == "dl_track_done":
+            self._handle_dl_track_done(iid, payload)
+        elif tag == "dl_preview_ready":
+            self._handle_preview_ready(iid, payload)
+        elif tag == "dl_preview_error":
+            self._handle_preview_error(iid, payload)
 
     def on_close(self):
+        if self._dl_cancel_event is not None:
+            self._dl_cancel_event.set()
+        self._stop_preview(update_state=False)
+        self.preview.close()
         self._hide_toast()
         self._close_bpm_offsets_dialog()
         self.root.destroy()

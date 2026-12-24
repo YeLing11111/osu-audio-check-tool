@@ -1,6 +1,6 @@
 # OsuAudioCheck
 
-本地桌面音频小工具：检查音频是否**疑似升频**、按规则检查是否**合规**，并把音频转换成合规的 **MP3 / Ogg Vorbis**。所有处理都在本机完成，不联网、不上传。
+本地桌面音频小工具：检查音频是否**疑似升频**、按规则检查是否**合规**、把音频转换成合规的 **MP3 / Ogg Vorbis**，并提供 **音频下载工具(beta)** 将网易云音乐的单曲 / 歌单下载到本地并内置预览。检查与转换都在本机完成，不联网、不上传；只有音频下载工具会访问网易云音乐接口。
 
 界面基于 Python 标准库 `tkinter` / `ttk`，不引入第三方 UI 依赖。
 
@@ -11,10 +11,11 @@
 - **音频转换**：转换为 MP3 或 Ogg Vorbis，自动选择规则允许范围内尽可能高的质量；转换后自动复测，只有通过全部规则的成品才会放入输出目录，原始文件不会被修改或覆盖。
 - **拖放添加**：支持把音频文件（或包含音频的文件夹）从资源管理器直接拖入“文件列表”区域；拖动经过时列表区域的背景与边框会变色并显示“松开以添加音频”提示，松开即加入列表，非音频文件会被忽略。
 - **BPM 检测**：内置的纯 Python 版 BPM 检测（移植自 [TimingAnalyz](https://github.com/Coosu/TimingAnalyz) 的 C# 算法，不调用外部 exe），保留 top 5 分组（tempo + count）输出；在第四个“BPM 检测(beta)”页签中，通过页签右上角的“BPM 检测”按钮手动触发，分析期间分组列显示“分析中… / Analyzing...”，完成后显示结果并高亮 samples 数最高的分组；每行第三列提供“详情”按钮，点击后弹出 offset 列表，第一条为起始 BPM（`0` + 初始 BPM），之后按时间顺序列出每个 BPM 变化点的 offset（整数毫秒，不含单位）与对应 BPM；分析出错时会在窗口右下角弹出提示框说明原因。
+- **音频下载工具(beta)**：点击工具栏右端的蓝紫渐变按钮 **音频下载工具(beta)** 进入独立下载页（点击“返回”回到主界面，文件列表状态保持不变，下载任务继续在后台运行）。支持网易云音乐单曲与歌单分享链接 / 分享文案 / `163cn.tv` 短链，仅保留网易云音乐（不支持 QQ 音乐）；歌单固定使用模式 2 多线程下载，依次解析歌单曲目并通过 eapi 接口获取最高可用音质链接，写入指定的保存文件夹（目录会被记住）。可选填写 Cookie（仅本次运行使用、不落盘，支持 `MUSIC_U` 等会员 / 无损凭据），匿名访问遇到版权或会员限制时会标记失败 / 跳过；接口返回试听片段时标记为“试听片段”。下载支持取消、失败重试与 `.part` 临时文件原子写入，重名自动加序号；下载完成的本地音频可在下载页选中后点击“预览”或双击，用内置轻量播放（FFmpeg 解码为临时 WAV + Windows `winsound` 异步播放）试听，支持“停止预览”，退出时自动清理临时文件。
 - **来源记录**：本工具转出的文件会附带 `<文件名>.provenance.json`（含 SHA-256、源规格、转换参数），用于低码率兜底规则判定。
-- **多语言界面**：简体中文 / 繁體中文 / English / Русский，可在窗口右上角切换。
+- **多语言界面**：简体中文 / 繁體中文 / English / Русский，可在窗口右上角切换（下载页同样适配）。
 - **外观与体验**：浅色 / 深色主题一键切换（初始跟随系统）、高分屏 DPI 适配、后台线程处理保持界面响应、自定义应用图标。
-- **跨会话记忆**：音频文件列表与界面语言选择会自动保存，重新打开后恢复。
+- **跨会话记忆**：音频文件列表、界面语言选择与音频下载保存目录会自动保存，重新打开后恢复；Cookie 不会保存。
 
 <img width="1392" height="924" alt="image" src="https://github.com/user-attachments/assets/f761a2f1-3086-458b-8178-5d5c270625b7" />
 <img width="1384" height="392" alt="image" src="https://github.com/user-attachments/assets/c6285ab1-c5fe-40ea-940c-e2596d36767f" />
@@ -37,7 +38,7 @@
 4. 点击“安装”，完成后可勾选“立即运行 OsuAudioCheck”。
 5. 以后双击桌面快捷方式，或从开始菜单启动 **OsuAudioCheck** 即可。
 
-安装包已内置 Python 运行时、numpy、tkinterdnd2（含 tkdnd 拖放库）、`ffmpeg.exe`、`ffprobe.exe` 与图标资源，目标电脑无需安装 Python、FFmpeg，也无需配置 `PATH`。
+安装包已内置 Python 运行时、numpy、tkinterdnd2（含 tkdnd 拖放库）、requests、pycryptodome、`ffmpeg.exe`、`ffprobe.exe` 与图标资源，目标电脑无需安装 Python、FFmpeg，也无需配置 `PATH`。
 
 - **静默安装 / 指定目录（可选）**：
 
@@ -99,7 +100,7 @@ dist\
 ## 环境要求
 
 - Python 3.11 及以上（Windows 建议使用 python.org 安装包，自带 Tkinter）
-- [NumPy](https://numpy.org/) 与 [tkinterdnd2](https://pypi.org/project/tkinterdnd2/)（拖放支持，`pip install -r requirements.txt` 会一并安装）
+- [NumPy](https://numpy.org/)、[tkinterdnd2](https://pypi.org/project/tkinterdnd2/)（拖放支持）、[requests](https://pypi.org/project/requests/) 与 [pycryptodome](https://pypi.org/project/pycryptodome/)（音频下载工具的网易云接口与加密；`pip install -r requirements.txt` 会一并安装）
 - FFmpeg / ffprobe，且包含 `libmp3lame` 与 `libvorbis` 编码器
 
 ### FFmpeg 定位顺序
@@ -137,6 +138,7 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
    - 点击“开始转换”，结果与输出路径会逐行显示。
 4. **BPM 检测(beta)**：在文件列表中选中音频，切到 **BPM 检测(beta)** 页签后点击页签内的 **BPM 检测** 按钮手动触发；结果显示在该页签中，页签包含 **文件 / 分组 / offset详情** 三列，保留原算法的 top 5 分组（tempo + count），并高亮样本数（samples）最高的 BPM 分组。点击每行的 **详情** 按钮可打开该文件的 offset 列表弹窗（Offset / BPM 两列）：第一条记录为起始 BPM（offset 为 `0`），之后按时间顺序记录每次 BPM 变化点的 offset 与对应 BPM；offset 为整数毫秒纯数字（例如 `14158`、`138631`，不带单位）。分析中、分析失败或无结果时该按钮处于禁用状态；弹窗支持关闭按钮与 `Esc` 关闭，并适配当前语言与主题。该功能由 `bpm.py` 内置实现（使用 numpy 与自带的 ffmpeg 解码），无需额外安装外部工具。
 5. 工具栏的 **刷新** 会移除已丢失的文件并更新仍存在文件的信息；**删除** 仅从列表移除（不删除磁盘文件），会先弹窗确认；**清空** 清空列表。
+6. **音频下载工具(beta)**：点击工具栏右端的渐变按钮进入下载页；粘贴网易云音乐单曲 / 歌单分享链接或整段分享文案（支持 `163cn.tv` 短链），选择保存文件夹（会记住上次目录），可选填写 Cookie（仅本次运行使用、不落盘），点击 **开始下载**。下载列表逐首显示状态与进度，可随时 **取消下载**；完成后选中歌曲点击 **预览** 或双击即可内置试听，点击 **停止预览** 停止。歌单固定使用模式 2 多线程下载；试听片段会在状态列标注“试听片段”并提示填写 Cookie 获取完整版。点击 **返回** 回到主界面，文件列表与正在进行的下载任务不受影响。
 
 ## 合规规则
 
@@ -155,10 +157,11 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
 | 内容 | Windows | 其他平台 |
 | --- | --- | --- |
 | 文件列表（`files.json`） | `%APPDATA%\AudioCheckTool\files.json` | `~/.audio_check_tool/files.json` |
-| 界面设置（`settings.json`，保存语言） | `%APPDATA%\AudioCheckTool\settings.json` | `~/.audio_check_tool/settings.json` |
+| 界面设置（`settings.json`，保存语言与下载目录） | `%APPDATA%\AudioCheckTool\settings.json` | `~/.audio_check_tool/settings.json` |
 
 - `files.json`：规范化绝对路径的 JSON 数组；列表变化时立即写入并原子替换。
-- `settings.json`：形如 `{"lang": "zh-CN"}`，切换语言时立即写入；配置缺失或非法时回退简体中文。
+- `settings.json`：形如 `{"lang": "zh-CN", "download_dir": "D:\\Music"}`，切换语言或开始 / 选择下载目录时立即写入（保留其他键）；配置缺失或非法时回退简体中文。
+- 音频下载 Cookie 仅保存在当前运行内存中，不会写入任何配置文件。
 - 检查结果、输出路径、质量档位、主题等不会持久化。
 
 ## 项目结构
@@ -170,6 +173,8 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
 ├── analyzer.py       # ffprobe 探测、平均码率测量、频谱分析与升频判定
 ├── compliance.py     # 5 条合规规则与来源记录读取
 ├── converter.py      # 受规则约束的 MP3 / Ogg Vorbis 转换与来源记录写入
+├── netease.py        # 网易云音乐链接解析、weapi/eapi 接口与音频下载（无 Tkinter 依赖）
+├── audio_preview.py  # 已下载音频的内置轻量预览（FFmpeg 解码 + winsound）
 ├── i18n.py           # 简体中文 / 繁體中文 / English / Русский 文案
 ├── build.ps1         # 一键构建免安装 exe 与 Windows 安装包
 ├── installer/        # Inno Setup 安装包脚本与中文语言文件
@@ -177,7 +182,7 @@ Linux 如缺少 Tkinter，可先安装：`sudo apt install python3-tk`（不同�
 │   ├── app.ico       # 多尺寸窗口/任务栏图标
 │   └── app.png       # 256×256 PNG 图标（非 Windows 回退）
 ├── tests/            # pytest 测试（开发依赖，非运行时依赖）
-├── requirements.txt  # 运行时依赖（numpy）
+├── requirements.txt  # 运行时依赖（numpy、tkinterdnd2、requests、pycryptodome）
 ├── tech_spec.md      # 完整技术规格
 └── README.md
 ```
@@ -194,7 +199,7 @@ python -m pytest -q
 
 ## 说明与限制
 
-- 本工具只做离线本地处理，不提供在线下载、播放器、标签编辑、封面嵌入、任务暂停/取消/断点续转等功能。
+- 本工具只做本地离线处理，除 **音频下载工具(beta)** 外不联网；不提供 QQ 音乐下载、下载前在线试听、播放进度条、标签编辑、封面嵌入、任务暂停/断点续传等功能。内置预览仅支持已下载完成的本地音频（Windows 使用 `winsound`，非 Windows 平台会提示不支持）。
 - 升频结论只是基于频谱证据的提示，真实高解析录音也可能因录制设备限制而缺少高频。
 - 来源记录是本工具的辅助凭证，并非防篡改审计。
 - 转换会保留文本元数据并丢弃封面。

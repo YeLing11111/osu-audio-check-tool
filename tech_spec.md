@@ -9,24 +9,28 @@
 
 ## 0. 一页摘要
 
-做一个**单窗口本地桌面小工具**，只解决三件事：
+做一个**单窗口本地桌面小工具**，主要解决三件事：
 
 1. 检查音频是否疑似由较低采样率升频而来（“假高音质”）。
 2. 按给定规则检查音频文件是否合规。
 3. 把本地音频自动转成**合规的 MP3 或 Ogg Vorbis**，输出目录可修改。
 
-技术栈：**Python 3.11+、Tkinter/ttk、NumPy、tkinterdnd2、FFmpeg/ffprobe**。运行时第三方 Python 依赖为 NumPy 与 tkinterdnd2（外部文件拖放）。不做插件系统、不做数据库、不做下载器、不做前后端分离。
+另提供 **音频下载工具(beta)**：解析网易云音乐单曲 / 歌单分享链接（固定模式 2 多线程），下载音频到指定文件夹，并对已下载的本地音频提供内置轻量预览。
 
-目标源码结构（4 个源码文件 + 测试）。下文的 `audio-tool/` 表示项目根目录；如果工作区为空，直接以工作区根目录作为 `audio-tool/`，不必再套一层子目录：
+技术栈：**Python 3.11+、Tkinter/ttk、NumPy、tkinterdnd2、requests、pycryptodome、FFmpeg/ffprobe**。运行时第三方 Python 依赖为 NumPy、tkinterdnd2（外部文件拖放）、requests 与 pycryptodome（网易云接口与加密）。不做插件系统、不做数据库、不做前后端分离；不打包 Node 运行时，网易云接口与加密逻辑以纯 Python 实现。
+
+目标源码结构（源码文件 + 测试）。下文的 `audio-tool/` 表示项目根目录；如果工作区为空，直接以工作区根目录作为 `audio-tool/`，不必再套一层子目录：
 
 ```text
 audio-tool/
-  app.py          # Tkinter 界面：升频检查 / 规则检查 / 转换 三个页签
-  analyzer.py     # ffprobe 探测、平均码率测量、频谱与升频判定
-  compliance.py   # 5 条规则检查 + 来源记录读取，输出 通过/不通过/待确认
-  converter.py    # 受规则约束的 MP3/Ogg Vorbis 转换、自动复测、来源记录
+  app.py           # Tkinter 界面：升频检查 / 规则检查 / 转换 / BPM 检测 / 音频下载工具
+  analyzer.py      # ffprobe 探测、平均码率测量、频谱与升频判定
+  compliance.py    # 5 条规则检查 + 来源记录读取，输出 通过/不通过/待确认
+  converter.py     # 受规则约束的 MP3/Ogg Vorbis 转换、自动复测、来源记录
+  netease.py       # 网易云链接解析、weapi/eapi 接口与音频下载（无 Tkinter 依赖）
+  audio_preview.py # 已下载音频的内置轻量预览（FFmpeg 解码 + winsound）
   requirements.txt
-  tests/          # pytest（开发依赖，非运行时依赖）
+  tests/           # pytest（开发依赖，非运行时依赖）
 ```
 
 ---
@@ -43,10 +47,10 @@ audio-tool/
 - 本工具转出的文件生成来源记录，用于低码率兜底判断。
 - 批量处理时界面保持响应；单个文件失败不影响其他文件。
 
-### 1.2 v1 明确不做
+### 1.2 明确不做
 
-- 任何在线音乐来源下载（网易云等）、登录、爬取。
-- 播放器、播放进度、实时麦克风频谱。
+- 网易云音乐以外的在线音乐来源（如 QQ 音乐）下载、账号登录流程、下载前在线试听；仅提供网易云音乐单曲 / 歌单下载（beta，见 9.5）。
+- 播放器、播放进度、实时麦克风频谱、本地音乐库管理；仅对已下载完成的音频提供内置“播放/停止”轻量预览。
 - 数据库、媒体库管理、撤销/重做、任务暂停/恢复、取消按钮、断点续转。
 - 位深造假检查（如 24bit 填充）、有损转无损鉴别、响度归一化、变速变调、剪辑。
 - 标签编辑、封面嵌入或复制（转换时保留文本元数据并丢弃封面）。
@@ -64,7 +68,8 @@ audio-tool/
 | 界面 | 标准库 `tkinter` + `ttk`（`ttk.Notebook`、`ttk.Treeview` 等） |
 | 数值计算 | `numpy` |
 | 文件拖放 | `tkinterdnd2`（内置 tkdnd 库，支持从程序外部拖入文件；打包时由 PyInstaller hook 收集对应平台的 tkdnd 文件） |
-| 媒体工具 | 外部进程 `ffmpeg`、`ffprobe`，需要 `libmp3lame` 和 `libvorbis` 编码器 |
+| 音频下载 | `requests`（HTTP 请求）、`pycryptodome`（weapi/eapi 的 AES/RSA 加密） |
+| 媒体工具 | 外部进程 `ffmpeg`、`ffprobe`，需要 `libmp3lame` 和 `libvorbis` 编码器；内置预览复用 `ffmpeg` 解码临时 WAV，播放使用 Windows 标准库 `winsound` |
 | 测试 | `pytest`，仅开发依赖 |
 | 平台 | Windows 优先，代码尽量跨平台；路径一律用 `pathlib.Path` |
 
@@ -95,15 +100,19 @@ audio-tool/
   analyzer.py            # MediaInfo、平均码率测量、升频/频谱分析
   compliance.py          # RuleId/RuleStatus、check_file()、来源记录读取
   converter.py           # TargetFormat、convert_one()、编码策略、来源记录写入
-  requirements.txt       # numpy、tkinterdnd2
+  netease.py             # 网易云链接解析、weapi/eapi 请求、下载与文件命名
+  audio_preview.py       # FFmpeg 解码临时 WAV、winsound 异步播放与清理
+  requirements.txt       # numpy、tkinterdnd2、requests、pycryptodome
   tests/
     conftest.py          # 生成测试音频的 fixture，定位 ffmpeg 并跳过缺失环境
     test_analyzer.py
     test_compliance.py
     test_converter.py
+    test_netease.py
+    test_audio_preview.py
 ```
 
-依赖方向：`app.py` → `converter.py` / `compliance.py` / `analyzer.py`；`converter.py` → `compliance.py`、`analyzer.py`、`provenance`（可放在 `converter.py` 或单独小模块）；`compliance.py` → `analyzer.py`。`analyzer.py` 不依赖其他业务模块。不要为四个文件再拆分层、抽象工厂或插件框架。
+依赖方向：`app.py` → `converter.py` / `compliance.py` / `analyzer.py` / `netease.py` / `audio_preview.py`；`converter.py` → `compliance.py`、`analyzer.py`、`provenance`（可放在 `converter.py` 或单独小模块）；`compliance.py` → `analyzer.py`；`audio_preview.py` → `analyzer.py`；`netease.py` 与 `audio_preview.py` 不依赖 Tkinter。`analyzer.py` 不依赖其他业务模块。不要为这些文件再拆分层、抽象工厂或插件框架。
 
 建议的数据类型与函数签名（名称可微调，语义不可变）：
 
@@ -648,8 +657,44 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 - 音频文件列表会跨会话保存：Windows 下存于 `%APPDATA%\AudioCheckTool\files.json`，其余平台存于 `~/.audio_check_tool/files.json`。内容为规范化绝对路径的 JSON 数组。
 - 列表变化（添加 / 删除 / 刷新移除丢失项 / 清空）时立即写入；先写临时文件再原子替换，避免损坏。
 - 启动时读取并恢复列表，仅保留仍存在且扩展名受支持的音频；已丢失的文件被跳过。恢复的列表初始为“未检查”，需重新点“检查”。
-- 界面语言选择同样跨会话保存：存于同目录 `settings.json`（`{"lang": "..."}`，值为 `zh-CN` / `zh-TW` / `en` / `ru`）。切换语言时立即写入（保留文件内其他键），先写临时文件再原子替换；启动时读取，配置缺失、损坏或值非法时回退简体中文。
+- 界面语言选择同样跨会话保存：存于同目录 `settings.json`（`{"lang": "...", "download_dir": "..."}`，`lang` 值为 `zh-CN` / `zh-TW` / `en` / `ru`）。切换语言或选择 / 开始下载到某目录时立即写入（保留文件内其他键），先写临时文件再原子替换；启动时读取，配置缺失、损坏或值非法时回退简体中文。
+- 音频下载工具会记住上次使用的保存目录（`download_dir`）；Cookie 仅在内存中使用，不落盘。
 - 检查结果、输出路径、质量档位、主题等**不持久化**。
+
+### 9.5 音频下载工具(beta)
+
+**入口与页面切换**
+
+- 顶部工具栏在“添加音频 / 添加音频文件夹 / 刷新 / 删除 / 清空 / 检查”同一行靠近右端提供蓝→紫渐变按钮“音频下载工具(beta)”（`tk.Canvas` 自绘，支持悬停变色）。
+- 点击后隐藏主界面内容（工具栏、文件列表、Notebook），进入与“文件列表”同级的新下载页；下载页保留顶部标题栏与底部状态栏，并提供“返回”按钮。
+- 返回主界面后文件列表状态保持不变；已启动的下载任务在后台继续运行。
+- 下载页与主界面一样适配四语言与浅色 / 深色主题切换。
+
+**下载页控件**
+
+- 分享链接输入框（支持整段分享文案、裸短链与多链接文本，含 `163cn.tv` 短链）。
+- 保存文件夹输入框 + “浏览” + “打开文件夹”；默认值来自 `settings.json` 的 `download_dir`，无记录时使用 `~/Music/OsuAudioCheck`（不自动创建，开始下载时按需创建并记住目录）。
+- 可选 Cookie 输入框（支持 `MUSIC_U=...; __csrf=...` 或只填单个 token，自动补 `MUSIC_U`）；默认匿名访问，仅本次运行使用。
+- “开始下载 / 取消下载”按钮、总体进度条与 `已完成/总数` 标签、下载列表（列：序号 / 歌曲 / 歌手 / 状态 / 进度）与汇总计数（总曲数 / 成功 / 失败 / 跳过）。
+- 选中已完成歌曲后“预览”启用，“停止预览”在准备或播放中启用；列表下方显示选中项详情（保存路径、试听提示、错误原因等）。
+
+**解析与下载流程（netease.py）**
+
+1. 从分享文本中提取 `music.163.com` / `y.music.163.com` 单曲或歌单链接，或解析 `163cn.tv` 短链跳转后识别；链接无效、为空分别映射为错误码。
+2. 歌单：`POST /api/v6/playlist/detail` 获取 `trackIds`（为空时回退 `tracks`）→ 批量 `/weapi/v3/song/detail`（每批最多 500 个 id，weapi 失败时回退明文 `/api/v3/song/detail`）获取歌曲名、歌手、专辑、时长；单曲：直接查询歌曲详情。
+3. 每首歌曲经 `/eapi/song/enhance/player/url/v1`（`level=hires`、`encodeType=flac`）获取直链；weapi/eapi 加密与请求头参考 MusicHelper 的 `node/util/crypto.js`、`node/util/request.js`。接口返回 `freeTrialInfo` 时标记为试听片段。
+4. 歌单固定采用 **模式 2**（多线程）下载：有界并发 `min(4, 曲目总数)` 个 worker 从队列取任务；单曲复用同一流程。
+5. 下载先写入同目录 `<文件名>.part`，完整校验（HTTP 状态、非 HTML、Content-Length / 非空）后 `os.replace` 原子替换为最终文件；失败或取消时清理 `.part`。
+6. 文件名 `<歌曲> - <歌手><扩展名>`（无歌手时仅歌曲名），非法字符替换，过长截断；已存在或本批次已预留时自动使用 ` (2)`、` (3)`…… 绝不覆盖；扩展名按接口返回类型 / URL 推断。
+7. 网络类错误（`network` / `http` / `api`）自动退避重试最多 3 次；`no_url` 标记为“跳过”；取消通过 `threading.Event` 检查，下载中可立即中断并清理半成品。
+8. 下载页显示每首状态：等待中 / 获取链接… / 下载中（百分比或已下载大小）/ 已完成 / 试听片段 / 失败 / 跳过 / 已取消；接口返回 `freeTrialInfo` 时提示填写 Cookie 可获取完整版，但仍允许预览。
+
+**内置预览（audio_preview.py）**
+
+- 仅对已下载完成的本地文件提供预览，不做下载前在线试听。
+- 后台线程调用 `ffmpeg` 将源文件解码为 44.1 kHz / 立体声 / 16-bit PCM 临时 WAV，缓存于系统临时目录下的 `OsuAudioCheck-preview-*`；解码失败 / 文件缺失 / FFmpeg 不可用分别映射为错误码。
+- 主线程用 Windows `winsound.PlaySound(..., SND_FILENAME | SND_ASYNC | SND_NODEFAULT)` 异步播放；切换预览或点击“停止预览”会停止上一首；根据 WAV 时长设置定时器在播完后复位状态。
+- 非 Windows 平台提示“当前平台不支持内置预览”；退出时停止播放并清理临时目录。
 
 ## 10. 线程与错误处理
 
@@ -658,7 +703,8 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 - Tkinter 控件只能在主线程访问。工作线程只负责调用分析/检查/转换函数，结果通过 `queue.Queue` 投递；主线程用 `root.after(80, poll)` 定时取出并更新控件。禁止在工作线程里直接改 `StringVar` 或操作 Treeview。
 - 页签一/二的批量分析、检查：各用一个后台线程顺序处理，避免同时启动大量探测。
 - 页签三的预检：一个后台线程顺序处理。转换：`ThreadPoolExecutor(max_workers=min(4, max(1, os.cpu_count() or 2)))`，每个文件调用一次 `convert_one`；`convert_one` 自行捕获所有异常为 `ConvertResult(FAILED)`，future 最外层再兜底一次。
-- 运行中切换页签不影响任务；关闭窗口时置停止标志，尽量终止已登记的活跃 FFmpeg 子进程，并在 `finally` 中清理临时目录。已发布到输出目录的文件不能被破坏。
+- 音频下载工具：链接解析与歌曲 / 歌单查询在单个后台准备线程执行，结果经队列投递主线程；确认曲目后启动 `min(4, 曲目总数)` 个后台下载线程从共享队列取任务，逐首调用 `download_track`，进度与最终状态同样经队列投递并按 tag / iid 分发。取消时置位 `threading.Event`，所有 worker 停止并向主线程上报已取消；关闭窗口时同时置位取消事件。内置预览的解码在后台线程执行，播放 / 停止只在主线程调用 `winsound`。
+- 运行中切换页面/页签不影响任务；关闭窗口时置停止标志，尽量终止已登记的活跃 FFmpeg 子进程，并在 `finally` 中清理临时目录；下载关闭窗口时停止预览并清理预览临时目录。已发布到输出目录的文件与已下载完成的音频不能被破坏。
 
 ### 10.2 错误处理清单
 
@@ -740,6 +786,11 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 - 低于 128 kbps 的源弹一次确认；取消只跳过这些文件；运行中控件禁用；完成后行内结果正确。
 - 转换后到规则检查页复核，本工具生成的文件为“合规”。
 
+### 11.5 音频下载工具测试
+
+- 自动化测试（不联网、不依赖 Tkinter）：链接解析（单曲 / 歌单 / `#/` 页面链接 / 分享文案 / 裸短链 / 无效输入 / 短链网络错误）、Cookie 解析、weapi/eapi 加密与解密、扩展名与文件名清理、重名与预留去重、`fetch_song_url` 的试听与无链接处理、歌单解析（`trackIds` 与详情回退）、流式下载写入 `.part` 后原子替换、取消 / 出错清理半成品与预留项、不覆盖已有文件；`audio_preview` 的临时 WAV 解码与缓存、缺失 / 损坏 / FFmpeg 错误、非 Windows 提示、临时目录清理；`settings.json` 中下载目录持久化与四语言下载文案键 / 占位符对齐。
+- 手工验收：点击工具栏渐变按钮进入下载页，返回后文件列表状态不变；单曲与歌单（含分享文案和 `163cn.tv` 短链）可下载到指定目录，目录被记住；填写 Cookie 可下载会员 / 无损曲目且 Cookie 不落盘；下载中取消可立即停止并清理 `.part`；下载完成的本地文件可预览 / 停止预览，切换预览会停止上一首；试听片段有明确标记与提示；深色 / 浅色主题与四语言切换下下载页布局和文案正常。
+
 ---
 
 ## 12. 建议实现顺序
@@ -772,6 +823,9 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -i <SRC>
 | 分析取样 | ≤60 s 整首；否则 20%/50%/80% 处各 20 s |
 | 升频 PSD 聚合 | 静音门限 -60 dBFS；有效帧 90 百分位；1/6 倍频程平滑 |
 | 并发转换 | `min(4, max(1, os.cpu_count() or 2))` 个 worker |
+| 并发下载 | `min(4, 曲目总数)` 个 worker（歌单固定模式 2 多线程） |
+| 下载失败重试 | 网络 / HTTP / API 类错误最多 3 次（退避 0.8s、1.6s） |
+| 预览格式 | FFmpeg 解码为 44.1 kHz / 2 声道 / 16-bit PCM 临时 WAV，`winsound` 异步播放 |
 | 清理策略 | 只发布合规结果；临时目录在 `dest_dir` 下并在 finally 删除 |
 
 已确认的业务口径：

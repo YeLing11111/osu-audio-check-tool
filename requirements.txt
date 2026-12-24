@@ -1,2 +1,4 @@
 numpy
 tkinterdnd2
+requests
+pycryptodome
