@@ -53,8 +53,10 @@ def test_download_error_and_state_keys_exist_in_all_languages():
              "dl_preview_paused", "dl_preview_stopped", "dl_preview_failed",
              "dl_preview_unsupported"}
     keys |= {"dl_subtitle", "dl_quality_select", "dl_quality_hint",
-             "dl_play", "dl_pause", "dl_replay",
+             "dl_play", "dl_pause", "dl_replay", "dl_volume",
              "dl_menu_view_info", "dl_menu_open_explorer",
+             "entry_menu_cut", "entry_menu_copy", "entry_menu_paste",
+             "entry_menu_select_all",
              "dl_info_title", "dl_info_name", "dl_info_artist", "dl_info_album",
              "dl_info_status", "dl_info_quality", "dl_info_path", "dl_info_spec",
              "dl_info_duration", "dl_info_bitrate", "dl_info_size",
@@ -106,6 +108,9 @@ def test_mix_hex_and_fmt_size():
     assert appmod._fmt_size(512) == "512 B"
     assert appmod._fmt_size(2048) == "2 KB"
     assert appmod._fmt_size(3 * 1024 * 1024) == "3.0 MB"
+    assert appmod._fmt_clock(0) == "0:00"
+    assert appmod._fmt_clock(59.9) == "0:59"
+    assert appmod._fmt_clock(3661.5) == "1:01:01"
 
 
 class FakeLabel:
@@ -337,8 +342,8 @@ class FakePreview:
         self.calls = []
         self.stops = 0
 
-    def play(self, wav, offset=0.0):
-        self.calls.append((Path(wav), float(offset)))
+    def play(self, wav, offset=0.0, volume=1.0):
+        self.calls.append((Path(wav), float(offset), float(volume)))
         return 100.0 - float(offset)
 
     def stop(self):
@@ -346,6 +351,25 @@ class FakePreview:
 
     def close(self):
         pass
+
+
+class FakeSlider:
+    def __init__(self):
+        self.value = 0.0
+        self.enabled = None
+        self.dragging = False
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+
+    def set_value(self, value):
+        self.value = float(value)
+
+    def get(self):
+        return self.value
+
+    def is_dragging(self):
+        return self.dragging
 
 
 def _make_preview_app(tmp_path):
@@ -368,6 +392,9 @@ def _make_preview_app(tmp_path):
     app.dl_pause_btn = FakeButton()
     app.dl_replay_btn = FakeButton()
     app.dl_preview_lbl = FakeLabel()
+    app.dl_seek_bar = FakeSlider()
+    app.dl_time_lbl = FakeLabel()
+    app.dl_volume_pct_lbl = FakeLabel()
     app._preview_token = 0
     app._preview_preparing_token = None
     app._preview_playing_token = None
@@ -378,6 +405,8 @@ def _make_preview_app(tmp_path):
     app._preview_started_at = 0.0
     app._preview_paused = False
     app._preview_after = None
+    app._preview_tick_after = None
+    app._preview_volume = 1.0
     app._preview_state = ("dl_preview_idle", {})
     return app
 
@@ -401,13 +430,18 @@ def test_preview_play_pause_resume_replay_and_finish(tmp_path, monkeypatch):
     app._preview_preparing_token = 1
     app._preview_iid = "dl-1"
     app._handle_preview_ready(1, {"wav": str(wav), "duration": 100.0, "iid": "dl-1"})
-    assert app.preview.calls == [(wav, 0.0)]
+    assert app.preview.calls == [(wav, 0.0, 1.0)]
     assert app._preview_state[0] == "dl_preview_playing"
     assert _preview_buttons(app) == (False, True, True)
+    assert app.dl_seek_bar.enabled is True
+    assert app.dl_seek_bar.value == 0.0
+    assert app.dl_time_lbl.options["text"] == "0:00 / 1:40"
     assert app._preview_after in app.root.jobs
     assert app.root.jobs[app._preview_after][0] == 100300
+    assert app._preview_tick_after in app.root.jobs
+    assert app.root.jobs[app._preview_tick_after][0] == 200
 
-    # 30 秒后暂停：记录位置并停止计时器
+    # 30 秒后暂停：记录位置并停止计时器，进度条仍可拖动
     now[0] = 30.0
     app._pause_preview()
     assert app._preview_paused is True
@@ -416,16 +450,21 @@ def test_preview_play_pause_resume_replay_and_finish(tmp_path, monkeypatch):
     assert app._preview_state[1]["name"] == "歌"
     assert app.preview.stops >= 1
     assert app.root.jobs == {}
+    assert app._preview_tick_after is None
     assert _preview_buttons(app) == (True, False, True)
+    assert app.dl_seek_bar.enabled is True
+    assert app.dl_seek_bar.value == pytest.approx(0.3)
+    assert app.dl_time_lbl.options["text"] == "0:30 / 1:40"
 
     # 暂停 10 秒后按播放：从 30 秒处续播 70 秒
     now[0] = 40.0
     app._play_selected()
-    assert app.preview.calls[-1] == (wav, 30.0)
+    assert app.preview.calls[-1] == (wav, 30.0, 1.0)
     assert app._preview_paused is False
     assert app._preview_started_at == 40.0
     assert app._preview_state[0] == "dl_preview_playing"
     assert app.root.jobs[app._preview_after][0] == 70300
+    assert app._preview_tick_after in app.root.jobs
     assert _preview_buttons(app) == (False, True, True)
 
     # 再播放 5 秒后暂停（累计 35 秒），再重播：从头开始
@@ -433,12 +472,14 @@ def test_preview_play_pause_resume_replay_and_finish(tmp_path, monkeypatch):
     app._pause_preview()
     assert app._preview_offset == pytest.approx(35.0)
     app._replay_selected()
-    assert app.preview.calls[-1] == (wav, 0.0)
+    assert app.preview.calls[-1] == (wav, 0.0, 1.0)
     assert app._preview_paused is False
     assert app._preview_offset == 0.0
     assert app._preview_started_at == 45.0
     assert app._preview_state[0] == "dl_preview_playing"
     assert app.root.jobs[app._preview_after][0] == 100300
+    assert app.dl_seek_bar.value == 0.0
+    assert app.dl_time_lbl.options["text"] == "0:00 / 1:40"
 
     # 播放到结尾自动停止
     token = app._preview_playing_token
@@ -448,6 +489,10 @@ def test_preview_play_pause_resume_replay_and_finish(tmp_path, monkeypatch):
     assert app._preview_iid is None
     assert app._preview_wav is None
     assert _preview_buttons(app) == (True, False, True)
+    assert app.dl_seek_bar.enabled is False
+    assert app.dl_seek_bar.value == 0.0
+    assert app.dl_time_lbl.options["text"] == "0:00 / 0:00"
+    assert app._preview_tick_after is None
 
 
 def test_preview_buttons_and_missing_file_errors(tmp_path):
@@ -455,15 +500,18 @@ def test_preview_buttons_and_missing_file_errors(tmp_path):
     app.dl_items["dl-1"]["state"] = "downloading"
     app._refresh_dl_preview_buttons()
     assert _preview_buttons(app) == (False, False, False)
+    assert app.dl_seek_bar.enabled is False
 
     app.dl_items["dl-1"]["state"] = "trial"
     app._refresh_dl_preview_buttons()
     assert _preview_buttons(app) == (True, False, True)
+    assert app.dl_seek_bar.enabled is False
 
     app._preview_preparing_token = 7
     app._preview_iid = "dl-1"
     app._refresh_dl_preview_buttons()
     assert _preview_buttons(app) == (False, False, False)
+    assert app.dl_seek_bar.enabled is False
     app._preview_preparing_token = None
     app._preview_iid = None
 
@@ -503,3 +551,126 @@ def test_preview_playing_other_track_keeps_pause_enabled(tmp_path, monkeypatch):
     app._pause_preview()
     assert app._preview_state[1]["name"] == "歌"
     assert _preview_buttons(app) == (True, False, True)
+
+
+def test_preview_tick_seek_and_volume(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(appmod.time, "monotonic", lambda: now[0])
+    app = _make_preview_app(tmp_path)
+    wav = tmp_path / "decoded.wav"
+    wav.write_bytes(b"x")
+    app._preview_token = 1
+    app._preview_preparing_token = 1
+    app._preview_iid = "dl-1"
+    app._handle_preview_ready(1, {"wav": str(wav), "duration": 100.0, "iid": "dl-1"})
+    assert app._preview_volume == 1.0
+
+    def fire_tick():
+        _ms, func = app.root.jobs.pop(app._preview_tick_after)
+        func()
+
+    # 定时刷新：12.5 秒时滑块约 0.125，时间向下取整显示 0:12
+    now[0] = 12.5
+    fire_tick()
+    assert app.dl_seek_bar.value == pytest.approx(0.125)
+    assert app.dl_time_lbl.options["text"] == "0:12 / 1:40"
+    assert app._preview_tick_after in app.root.jobs
+
+    # 拖动期间定时器不覆盖滑块和时间文字
+    app.dl_seek_bar.dragging = True
+    app.dl_seek_bar.set_value(0.5)
+    app._on_dl_seek_drag(0.5)
+    assert app.dl_time_lbl.options["text"] == "0:50 / 1:40"
+    now[0] = 20.0
+    fire_tick()
+    assert app.dl_seek_bar.value == pytest.approx(0.5)
+    assert app.dl_time_lbl.options["text"] == "0:50 / 1:40"
+
+    # 松手跳转到 50 秒：播放中立即从目标位置续播 50 秒
+    app.dl_seek_bar.dragging = False
+    stops_before = app.preview.stops
+    app._seek_preview(0.5)
+    assert app.preview.calls[-1] == (wav, 50.0, 1.0)
+    assert app.preview.stops > stops_before
+    assert app._preview_offset == pytest.approx(50.0)
+    assert app._preview_started_at == 20.0
+    assert app.root.jobs[app._preview_after][0] == 50300
+    assert app.dl_seek_bar.value == pytest.approx(0.5)
+    assert app.dl_time_lbl.options["text"] == "0:50 / 1:40"
+
+    # 音量拖动中只更新百分比，不重启播放；松手后从当前位置按新音量续播
+    calls_before = len(app.preview.calls)
+    app._on_dl_volume_change(0.4)
+    assert app.dl_volume_pct_lbl.options["text"] == "40%"
+    assert len(app.preview.calls) == calls_before
+    now[0] = 25.0  # 已播放 5 秒 → 55 秒
+    app._apply_dl_volume(0.4)
+    assert app._preview_volume == pytest.approx(0.4)
+    assert app.dl_volume_pct_lbl.options["text"] == "40%"
+    assert app.preview.calls[-1] == (wav, 55.0, 0.4)
+    assert app._preview_offset == pytest.approx(55.0)
+    assert app._preview_started_at == 25.0
+    assert app.root.jobs[app._preview_after][0] == 45300
+
+    # 暂停后调音量不重启播放；续播时使用新音量
+    now[0] = 30.0  # 55 + 5 = 60 秒
+    app._pause_preview()
+    assert app._preview_offset == pytest.approx(60.0)
+    calls_before = len(app.preview.calls)
+    app._apply_dl_volume(0.25)
+    assert len(app.preview.calls) == calls_before
+    assert app.dl_volume_pct_lbl.options["text"] == "25%"
+    now[0] = 35.0
+    app._play_selected()
+    assert app.preview.calls[-1] == (wav, 60.0, 0.25)
+    assert app.root.jobs[app._preview_after][0] == 40300
+
+    # 暂停中拖动进度条只定位不播放；恢复播放时从新位置开始
+    now[0] = 40.0  # 60 + 5 = 65 秒
+    app._pause_preview()
+    assert app._preview_offset == pytest.approx(65.0)
+    calls_before = len(app.preview.calls)
+    app._seek_preview(0.25)
+    assert len(app.preview.calls) == calls_before
+    assert app._preview_paused is True
+    assert app._preview_offset == pytest.approx(25.0)
+    assert app.dl_seek_bar.value == pytest.approx(0.25)
+    assert app.dl_time_lbl.options["text"] == "0:25 / 1:40"
+    assert app._preview_state[0] == "dl_preview_paused"
+    app._play_selected()
+    assert app.preview.calls[-1] == (wav, 25.0, 0.25)
+    assert app._preview_state[0] == "dl_preview_playing"
+
+    # 拖到末尾（100%）等价于停止并复位
+    app._seek_preview(1.0)
+    assert app._preview_state[0] == "dl_preview_stopped"
+    assert app._preview_playing_token is None
+    assert app._preview_wav is None
+    assert app.dl_seek_bar.enabled is False
+    assert app.dl_seek_bar.value == 0.0
+    assert app.dl_time_lbl.options["text"] == "0:00 / 0:00"
+    assert app.root.jobs == {}
+    assert _preview_buttons(app) == (True, False, True)
+
+
+def test_preview_volume_persists_for_next_track(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(appmod.time, "monotonic", lambda: now[0])
+    app = _make_preview_app(tmp_path)
+    wav = tmp_path / "decoded.wav"
+    wav.write_bytes(b"x")
+    app._apply_dl_volume(0.6)
+    assert app._preview_volume == pytest.approx(0.6)
+    assert app.preview.calls == []  # 空闲时调音量不触发播放
+    app._preview_token = 1
+    app._preview_preparing_token = 1
+    app._preview_iid = "dl-1"
+    app._handle_preview_ready(1, {"wav": str(wav), "duration": 100.0, "iid": "dl-1"})
+    assert app.preview.calls == [(wav, 0.0, 0.6)]
+    # 音量超出范围时被钳制
+    app._apply_dl_volume(3.0)
+    assert app._preview_volume == 1.0
+    assert app.preview.calls[-1] == (wav, 0.0, 1.0)
+    app._apply_dl_volume(-1.0)
+    assert app._preview_volume == 0.0
+    assert app.preview.calls[-1] == (wav, 0.0, 0.0)

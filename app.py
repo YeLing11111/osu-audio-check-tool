@@ -405,6 +405,14 @@ def _fmt_duration(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def _fmt_clock(seconds: float) -> str:
+    """预览进度时间（向下取整，避免尚未播完就显示总时长）。"""
+    total = max(0, int(float(seconds or 0)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
 def _reveal_in_explorer(path: Path) -> None:
     """在系统文件管理器中显示文件（Windows 下选中该文件）。"""
     path = Path(path)
@@ -549,6 +557,166 @@ class IconButton(tk.Canvas):
         self._hide_tip()
 
 
+class SliderBar(tk.Canvas):
+    """下载页预览用的水平滑条（播放进度 / 音量），自绘并支持鼠标拖拽与主题。"""
+
+    HEIGHT = 22
+    PAD = 8
+
+    def __init__(self, parent, command=None, on_change=None, width=120,
+                 family: str = "Segoe UI"):
+        super().__init__(parent, width=width, height=self.HEIGHT,
+                         highlightthickness=0, bd=0, cursor="hand2", takefocus=1)
+        self._command = command
+        self._on_change = on_change
+        self._family = family
+        self._req_width = int(width)
+        self._value = 0.0
+        self._enabled = True
+        self._dragging = False
+        self._hover = False
+        self._press_value = 0.0
+        self._theme = THEMES["light"]
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<KeyPress-Left>", lambda _e: self._nudge(-0.05))
+        self.bind("<KeyPress-Right>", lambda _e: self._nudge(0.05))
+        self.bind("<KeyPress-Home>", lambda _e: self._nudge_to(0.0))
+        self.bind("<KeyPress-End>", lambda _e: self._nudge_to(1.0))
+        self._draw()
+
+    def get(self) -> float:
+        return self._value
+
+    def is_dragging(self) -> bool:
+        return self._dragging
+
+    def set_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        if not enabled:
+            self._dragging = False
+            self._hover = False
+        self.configure(cursor="hand2" if enabled else "")
+        self._draw()
+
+    def apply_theme(self, theme: dict):
+        self._theme = theme
+        self._draw()
+
+    def set_value(self, value: float):
+        """由程序更新显示位置，不触发回调。"""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = 0.0
+        v = max(0.0, min(1.0, v))
+        if abs(v - self._value) < 1e-5:
+            return
+        self._value = v
+        self._draw()
+
+    def _apply(self, value: float, notify: bool):
+        v = max(0.0, min(1.0, float(value)))
+        changed = abs(v - self._value) >= 1e-5
+        self._value = v
+        self._draw()
+        if changed and notify and self._on_change is not None:
+            self._on_change(v)
+
+    def _width(self) -> int:
+        try:
+            w = self.winfo_width()
+        except tk.TclError:
+            w = self._req_width
+        return max(self._req_width, w, self.PAD * 2 + 2)
+
+    def _x_to_value(self, x: float) -> float:
+        x0 = self.PAD
+        x1 = self._width() - self.PAD
+        if x1 <= x0:
+            return 0.0
+        return max(0.0, min(1.0, (float(x) - x0) / float(x1 - x0)))
+
+    def _draw(self):
+        self.delete("all")
+        p = self._theme
+        w, h = self._width(), self.HEIGHT
+        self.configure(bg=p["surface"])
+        x0, x1 = self.PAD, w - self.PAD
+        cy = h // 2
+        self.create_line(x0, cy, x1, cy, fill=p["border"], width=4, capstyle="round")
+        tx = x0 + (x1 - x0) * self._value
+        if self._enabled and 0.0 < self._value <= 1.0:
+            self.create_line(x0, cy, max(x0, tx), cy, fill=p["accent"], width=4,
+                             capstyle="round")
+        r = 6 if (self._hover or self._dragging) else 5
+        thumb = p["accent"] if self._enabled else p["disabled"]
+        self.create_oval(tx - r, cy - r, tx + r, cy + r, fill=thumb,
+                         outline=p["surface"], width=2)
+
+    def _on_press(self, event):
+        if not self._enabled:
+            return
+        self.focus_set()
+        self._dragging = True
+        self._press_value = self._value
+        self._apply(self._x_to_value(event.x), notify=True)
+
+    def _on_drag(self, event):
+        if not self._enabled or not self._dragging:
+            return
+        self._apply(self._x_to_value(event.x), notify=True)
+
+    def _on_release(self, event):
+        if not self._enabled or not self._dragging:
+            return
+        self._dragging = False
+        self._apply(self._x_to_value(event.x), notify=True)
+        self._draw()
+        if abs(self._value - self._press_value) >= 1e-5 and self._command is not None:
+            self._command(self._value)
+
+    def _nudge(self, delta: float):
+        if not self._enabled:
+            return
+        self._nudge_to(self._value + delta)
+
+    def _nudge_to(self, value: float):
+        if not self._enabled:
+            return
+        v = max(0.0, min(1.0, float(value)))
+        if abs(v - self._value) < 1e-5:
+            return
+        self._apply(v, notify=True)
+        if self._command is not None:
+            self._command(v)
+
+    def _on_enter(self, _event):
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _event):
+        self._hover = False
+        self._draw()
+
+
+# 输入框右键菜单键 -> 触发的 Tk 虚拟事件（「全选」单独处理）
+ENTRY_MENU_EVENTS = {
+    "entry_menu_cut": "<<Cut>>",
+    "entry_menu_copy": "<<Copy>>",
+    "entry_menu_paste": "<<Paste>>",
+    "entry_menu_select_all": "",
+}
+ENTRY_MENU_KEYS = tuple(ENTRY_MENU_EVENTS)
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -627,9 +795,12 @@ class App:
         self._preview_started_at = 0.0
         self._preview_paused = False
         self._preview_after = None
+        self._preview_tick_after = None
+        self._preview_volume = 1.0
         self._preview_state: tuple[str, dict] = ("dl_preview_idle", {})
         self._dl_menu_iid: str | None = None
         self._dl_info_token = 0
+        self._entry_menu_widget = None
 
         self._build_header()
         self._build_statusbar()
@@ -766,12 +937,16 @@ class App:
         self.dl_quality_hint_lbl.configure(text=self.t("dl_quality_hint"))
         self._refresh_dl_level_options()
         self.dl_list_title_lbl.configure(text=self.t("dl_list_title"))
+        self.dl_volume_lbl.configure(text=self.t("dl_volume"))
         self.dl_play_btn.set_tooltip(self.t("dl_play"))
         self.dl_pause_btn.set_tooltip(self.t("dl_pause"))
         self.dl_replay_btn.set_tooltip(self.t("dl_replay"))
         if hasattr(self, "dl_menu"):
             self.dl_menu.entryconfigure(0, label=self.t("dl_menu_view_info"))
             self.dl_menu.entryconfigure(1, label=self.t("dl_menu_open_explorer"))
+        if hasattr(self, "entry_menu"):
+            for idx, key in enumerate(ENTRY_MENU_KEYS):
+                self.entry_menu.entryconfigure(idx, label=self.t(key))
         self._set_columns(self.dl_tree, (
             "dl_col_index", "dl_col_song", "dl_col_artist", "dl_col_status", "dl_col_progress",
         ))
@@ -939,7 +1114,9 @@ class App:
         self._draw_download_tool_button()
         for btn in (getattr(self, "dl_play_btn", None),
                     getattr(self, "dl_pause_btn", None),
-                    getattr(self, "dl_replay_btn", None)):
+                    getattr(self, "dl_replay_btn", None),
+                    getattr(self, "dl_seek_bar", None),
+                    getattr(self, "dl_volume_bar", None)):
             if btn is not None:
                 btn.apply_theme(p)
 
@@ -1552,17 +1729,37 @@ class App:
                                       self.t("dl_play"), family=self.family)
         self.dl_play_btn.pack(side="right", padx=(0, 6))
         self.dl_preview_lbl = ttk.Label(songs, text=self.t("dl_preview_idle"), style="CardSub.TLabel")
-        self.dl_preview_lbl.pack(anchor="w", padx=12, pady=(0, 4))
+        self.dl_preview_lbl.pack(anchor="w", padx=12, pady=(0, 2))
+
+        seek_row = ttk.Frame(songs, style="Card.TFrame", padding=(12, 0, 12, 4))
+        seek_row.pack(fill="x")
+        self.dl_seek_bar = SliderBar(seek_row, command=self._seek_preview,
+                                     on_change=self._on_dl_seek_drag, width=220,
+                                     family=self.family)
+        self.dl_seek_bar.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.dl_seek_bar.set_enabled(False)
+        self.dl_time_lbl = ttk.Label(seek_row, text=f"{_fmt_clock(0)} / {_fmt_clock(0)}",
+                                     style="CardSub.TLabel")
+        self.dl_time_lbl.pack(side="left", padx=(0, 14))
+        self.dl_volume_lbl = ttk.Label(seek_row, text=self.t("dl_volume"), style="CardSub.TLabel")
+        self.dl_volume_lbl.pack(side="left")
+        self.dl_volume_bar = SliderBar(seek_row, command=self._apply_dl_volume,
+                                       on_change=self._on_dl_volume_change, width=96,
+                                       family=self.family)
+        self.dl_volume_bar.pack(side="left", padx=(6, 4))
+        self.dl_volume_bar.set_value(self._preview_volume)
+        self.dl_volume_pct_lbl = ttk.Label(seek_row, text=self._volume_pct_text(self._preview_volume),
+                                           style="CardSub.TLabel", width=4, anchor="w")
+        self.dl_volume_pct_lbl.pack(side="left")
 
         body = ttk.Frame(songs, style="Card.TFrame", padding=(10, 0, 10, 6))
         body.pack(fill="both", expand=True)
         cols = ("dl_col_index", "dl_col_song", "dl_col_artist", "dl_col_status", "dl_col_progress")
         self.dl_tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse",
                                     height=12)
-        for c, w, anchor in zip(cols, (60, 380, 220, 130, 110),
-                                ("center", "w", "w", "center", "center")):
-            self.dl_tree.heading(c, text=self.t(c))
-            self.dl_tree.column(c, width=w, anchor=anchor)
+        for c, w in zip(cols, (60, 380, 220, 130, 110)):
+            self.dl_tree.heading(c, text=self.t(c), anchor="center")
+            self.dl_tree.column(c, width=w, anchor="center", minwidth=44)
         vsb = ttk.Scrollbar(body, orient="vertical", command=self.dl_tree.yview)
         self.dl_tree.configure(yscrollcommand=vsb.set)
         self.dl_tree.pack(side="left", fill="both", expand=True)
@@ -1578,6 +1775,15 @@ class App:
                                  command=self._dl_menu_view_info)
         self.dl_menu.add_command(label=self.t("dl_menu_open_explorer"),
                                  command=self._dl_menu_open_explorer)
+
+        self.entry_menu = tk.Menu(self.root, tearoff=0)
+        for key in ENTRY_MENU_KEYS:
+            self.entry_menu.add_command(label=self.t(key),
+                                        command=lambda k=key: self._on_entry_menu(k))
+        for entry in (self.dl_link_entry, self.dl_out_entry, self.dl_cookie_entry):
+            entry.bind("<Button-3>", self._on_entry_right_click)
+            if sys.platform == "darwin":
+                entry.bind("<Button-2>", self._on_entry_right_click)
 
         self.dl_detail_lbl = ttk.Label(songs, text=self.t("dl_detail_idle"), style="CardSub.TLabel")
         self.dl_detail_lbl.pack(anchor="w", padx=12, pady=(0, 8))
@@ -2036,6 +2242,61 @@ class App:
             return
         self._preview_selected()
 
+    # ------------------------------------------------------------------ 输入框右键菜单
+    def _on_entry_right_click(self, event):
+        """输入框右键菜单：剪切 / 复制 / 粘贴 / 全选（仅对可用输入框生效）。"""
+        widget = event.widget
+        try:
+            if str(widget.cget("state")) == "disabled":
+                return "break"
+        except tk.TclError:
+            return "break"
+        widget.focus_set()
+        self._entry_menu_widget = widget
+        try:
+            has_sel = bool(widget.selection_present())
+        except tk.TclError:
+            has_sel = False
+        try:
+            has_clip = bool(self.root.clipboard_get())
+        except tk.TclError:
+            has_clip = False
+        try:
+            has_text = bool(widget.get())
+        except tk.TclError:
+            has_text = False
+        states = {
+            "entry_menu_cut": "normal" if has_sel else "disabled",
+            "entry_menu_copy": "normal" if has_sel else "disabled",
+            "entry_menu_paste": "normal" if has_clip else "disabled",
+            "entry_menu_select_all": "normal" if has_text else "disabled",
+        }
+        for idx, key in enumerate(ENTRY_MENU_KEYS):
+            self.entry_menu.entryconfigure(idx, label=self.t(key), state=states[key])
+        try:
+            self.entry_menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            self.entry_menu.grab_release()
+        return "break"
+
+    def _on_entry_menu(self, key: str):
+        widget = self._entry_menu_widget
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists() or str(widget.cget("state")) == "disabled":
+                return
+            widget.focus_set()
+            if key == "entry_menu_select_all":
+                widget.selection_range(0, "end")
+                widget.icursor("end")
+            else:
+                event_name = ENTRY_MENU_EVENTS.get(key)
+                if event_name:
+                    widget.event_generate(event_name)
+        except tk.TclError:
+            pass
+
     def _on_dl_right_click(self, event):
         """下载列表右键菜单：选中行后弹出查看信息 / 在资源管理器中打开。"""
         if not hasattr(self, "dl_tree"):
@@ -2271,8 +2532,18 @@ class App:
         pause_btn.set_enabled(playing and not preparing)
         # 重播：选中可预览曲目（准备期间禁用，避免重复提交）
         replay_btn.set_enabled(can_preview and not preparing)
+        # 进度条：已解码且处于播放 / 暂停会话中可拖动（准备期间禁用）
+        seek_bar = getattr(self, "dl_seek_bar", None)
+        if seek_bar is not None:
+            seek_bar.set_enabled(
+                self._preview_playing_token is not None
+                and self._preview_wav is not None
+                and self._preview_duration > 0
+                and not preparing
+            )
 
     def _reset_preview_session(self):
+        self._cancel_preview_tick()
         self._preview_preparing_token = None
         self._preview_playing_token = None
         self._preview_iid = None
@@ -2281,6 +2552,7 @@ class App:
         self._preview_offset = 0.0
         self._preview_started_at = 0.0
         self._preview_paused = False
+        self._reset_preview_progress()
 
     def _cancel_preview_timer(self):
         if self._preview_after is not None:
@@ -2289,6 +2561,161 @@ class App:
             except tk.TclError:
                 pass
             self._preview_after = None
+
+    # ------------------------------------------------------------------ 预览进度与音量
+    @staticmethod
+    def _volume_pct_text(volume: float) -> str:
+        return f"{int(round(float(volume) * 100))}%"
+
+    def _refresh_dl_volume_label(self):
+        lbl = getattr(self, "dl_volume_pct_lbl", None)
+        if lbl is not None:
+            lbl.configure(text=self._volume_pct_text(getattr(self, "_preview_volume", 1.0)))
+
+    def _on_dl_volume_change(self, value: float):
+        # 拖动过程中只刷新百分比文字，松手后再重启播放应用新音量
+        lbl = getattr(self, "dl_volume_pct_lbl", None)
+        if lbl is not None:
+            lbl.configure(text=self._volume_pct_text(value))
+
+    def _apply_dl_volume(self, value: float):
+        """音量滑条松手 / 键盘调整后生效：播放中立即从当前位置按新音量续播。"""
+        try:
+            volume = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            volume = 1.0
+        self._preview_volume = volume
+        self._refresh_dl_volume_label()
+        token = self._preview_playing_token
+        if (token is None or self._preview_paused
+                or self._preview_preparing_token is not None):
+            return
+        if self._preview_wav is None or self._preview_duration <= 0:
+            return
+        elapsed = self._preview_elapsed()
+        self._cancel_preview_timer()
+        self._cancel_preview_tick()
+        self.preview.stop()
+        if elapsed >= self._preview_duration - 0.05:
+            self._on_preview_timer(token)
+            return
+        try:
+            remaining = self.preview.play(self._preview_wav, elapsed, volume)
+        except audio_preview.PreviewError as exc:
+            self._set_preview_error(exc.code, exc.detail or str(exc))
+            return
+        self._preview_offset = elapsed
+        self._preview_started_at = time.monotonic()
+        self._set_preview_progress(elapsed, self._preview_duration)
+        self._schedule_preview_timer(token, remaining)
+        self._schedule_preview_tick(token)
+
+    def _preview_elapsed(self) -> float:
+        """当前播放位置（秒）：暂停时即记录偏移，播放中按单调时钟累加。"""
+        if self._preview_paused or self._preview_playing_token is None:
+            elapsed = self._preview_offset
+        else:
+            elapsed = self._preview_offset + max(
+                0.0, time.monotonic() - self._preview_started_at)
+        if self._preview_duration > 0:
+            elapsed = min(elapsed, self._preview_duration)
+        return max(0.0, elapsed)
+
+    def _update_dl_time_label(self, position: float, total: float):
+        lbl = getattr(self, "dl_time_lbl", None)
+        if lbl is not None:
+            lbl.configure(text=f"{_fmt_clock(position)} / {_fmt_clock(total)}")
+
+    def _reset_preview_progress(self):
+        bar = getattr(self, "dl_seek_bar", None)
+        if bar is not None:
+            bar.set_value(0.0)
+            bar.set_enabled(False)
+        self._update_dl_time_label(0.0, 0.0)
+
+    def _set_preview_progress(self, position: float, total: float | None = None):
+        if total is None:
+            total = self._preview_duration
+        try:
+            total = float(total)
+            position = float(position)
+        except (TypeError, ValueError):
+            total, position = 0.0, 0.0
+        bar = getattr(self, "dl_seek_bar", None)
+        if bar is not None:
+            bar.set_value((position / total) if total > 0 else 0.0)
+        self._update_dl_time_label(position, total)
+
+    def _on_dl_seek_drag(self, frac: float):
+        # 拖动过程中只更新时间文字；松手后由 _seek_preview 真正跳转
+        if self._preview_duration > 0:
+            self._update_dl_time_label(frac * self._preview_duration, self._preview_duration)
+
+    def _seek_preview(self, frac: float):
+        """进度条点击 / 拖拽松手后跳转：播放中立即从目标位置续播，暂停中仅定位。"""
+        token = self._preview_playing_token
+        if (token is None or self._preview_wav is None
+                or self._preview_duration <= 0
+                or self._preview_preparing_token is not None):
+            return
+        frac = max(0.0, min(1.0, float(frac)))
+        duration = self._preview_duration
+        target = frac * duration
+        if frac >= 1.0 or target >= duration - 0.05:
+            self._cancel_preview_timer()
+            self._cancel_preview_tick()
+            self._preview_paused = False
+            self._on_preview_timer(token)
+            return
+        self._cancel_preview_timer()
+        self._cancel_preview_tick()
+        self.preview.stop()
+        if self._preview_paused:
+            self._preview_offset = target
+            self._preview_started_at = 0.0
+            self._set_preview_progress(target, duration)
+            self._refresh_dl_preview_buttons()
+            return
+        try:
+            remaining = self.preview.play(self._preview_wav, target, self._preview_volume)
+        except audio_preview.PreviewError as exc:
+            self._set_preview_error(exc.code, exc.detail or str(exc))
+            return
+        self._preview_offset = target
+        self._preview_started_at = time.monotonic()
+        self._set_preview_progress(target, duration)
+        self._refresh_dl_preview_buttons()
+        self._schedule_preview_timer(token, remaining)
+        self._schedule_preview_tick(token)
+
+    def _cancel_preview_tick(self):
+        job = getattr(self, "_preview_tick_after", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._preview_tick_after = None
+
+    def _schedule_preview_tick(self, token: int):
+        self._cancel_preview_tick()
+        self._preview_tick_after = self.root.after(
+            200, lambda t=token: self._on_preview_tick(t))
+
+    def _on_preview_tick(self, token: int):
+        self._preview_tick_after = None
+        if token != self._preview_playing_token or self._preview_paused:
+            return
+        duration = self._preview_duration
+        if duration > 0:
+            elapsed = self._preview_elapsed()
+            bar = getattr(self, "dl_seek_bar", None)
+            dragging = bar is not None and bar.is_dragging()
+            if not dragging:
+                if bar is not None:
+                    bar.set_value(elapsed / duration)
+                self._update_dl_time_label(elapsed, duration)
+        self._schedule_preview_tick(token)
 
     def _schedule_preview_timer(self, token: int, seconds: float):
         self._cancel_preview_timer()
@@ -2335,15 +2762,18 @@ class App:
                 self._start_preview_selected(iid, path)
                 return
             try:
-                remaining = self.preview.play(self._preview_wav, self._preview_offset)
+                remaining = self.preview.play(
+                    self._preview_wav, self._preview_offset, self._preview_volume)
             except audio_preview.PreviewError as exc:
                 self._set_preview_error(exc.code, exc.detail or str(exc))
                 return
             self._preview_paused = False
             self._preview_started_at = time.monotonic()
             self._set_preview_state("dl_preview_playing", name=item["track"].name)
+            self._set_preview_progress(self._preview_offset, self._preview_duration)
             self._refresh_dl_preview_buttons()
             self._schedule_preview_timer(token, remaining)
+            self._schedule_preview_tick(token)
             return
         self._start_preview_selected(iid, path)
 
@@ -2395,7 +2825,8 @@ class App:
             self._preview_playing_token = None
             self._preview_paused = False
             try:
-                remaining = self.preview.play(self._preview_wav, 0.0)
+                remaining = self.preview.play(
+                    self._preview_wav, 0.0, self._preview_volume)
             except audio_preview.PreviewError as exc:
                 self._set_preview_error(exc.code, exc.detail or str(exc))
                 return
@@ -2403,8 +2834,10 @@ class App:
             self._preview_offset = 0.0
             self._preview_started_at = time.monotonic()
             self._set_preview_state("dl_preview_playing", name=item["track"].name)
+            self._set_preview_progress(0.0, self._preview_duration)
             self._refresh_dl_preview_buttons()
             self._schedule_preview_timer(token, remaining)
+            self._schedule_preview_tick(token)
             return
         self._start_preview_selected(iid, path)
 
@@ -2413,20 +2846,21 @@ class App:
         token = self._preview_playing_token
         if token is None or self._preview_paused or self._preview_preparing_token is not None:
             return
-        elapsed = self._preview_offset + max(0.0, time.monotonic() - self._preview_started_at)
+        elapsed = self._preview_elapsed()
         if self._preview_duration > 0 and elapsed >= self._preview_duration - 0.05:
             self._cancel_preview_timer()
+            self._cancel_preview_tick()
             self._on_preview_timer(token)
             return
         self._cancel_preview_timer()
-        if self._preview_duration > 0:
-            elapsed = min(elapsed, self._preview_duration)
+        self._cancel_preview_tick()
         self._preview_offset = max(0.0, elapsed)
         self._preview_paused = True
         self.preview.stop()
         item = self.dl_items.get(self._preview_iid) if self._preview_iid else None
         name = item["track"].name if item else ""
         self._set_preview_state("dl_preview_paused", name=name)
+        self._set_preview_progress(self._preview_offset, self._preview_duration)
         self._refresh_dl_preview_buttons()
 
     def _preview_worker(self, token: int, iid: str, path: Path):
@@ -2448,7 +2882,7 @@ class App:
         name = item["track"].name if item else ""
         wav = Path(payload["wav"])
         try:
-            remaining = self.preview.play(wav)
+            remaining = self.preview.play(wav, 0.0, self._preview_volume)
         except audio_preview.PreviewError as exc:
             self._set_preview_error(exc.code, exc.detail or str(exc))
             return
@@ -2467,8 +2901,10 @@ class App:
         self._preview_started_at = time.monotonic()
         self._preview_paused = False
         self._set_preview_state("dl_preview_playing", name=name)
+        self._set_preview_progress(0.0, duration)
         self._refresh_dl_preview_buttons()
         self._schedule_preview_timer(token, duration)
+        self._schedule_preview_tick(token)
 
     def _handle_preview_error(self, token: int, payload: dict):
         if token != self._preview_token or self._preview_preparing_token != token:

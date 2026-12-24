@@ -14,6 +14,8 @@ import wave
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
+
 import analyzer
 
 
@@ -27,13 +29,15 @@ class PreviewError(Exception):
 
 
 class AudioPreview:
-    """管理临时 WAV 与系统异步播放，支持播放 / 暂停后按偏移续播 / 停止。"""
+    """管理临时 WAV 与系统异步播放，支持按偏移续播、音量缩放与停止。"""
 
     def __init__(self, ffmpeg: Optional[str] = None, temp_root: Optional[Path] = None):
         self._ffmpeg = ffmpeg
         self._temp_root = Path(temp_root) if temp_root else None
         self._owns_temp = temp_root is None
         self._current: Optional[Path] = None
+        self._clip_spec: Optional[tuple] = None
+        self._clip_duration = 0.0
 
     # ------------------------------------------------------------------ 临时目录
     def _dir(self) -> Path:
@@ -126,16 +130,29 @@ class AudioPreview:
         except (OSError, wave.Error, EOFError) as exc:
             raise PreviewError("decode", str(exc)) from exc
 
-    def slice_from(self, wav: Path, offset: float) -> tuple[Path, float]:
-        """从 offset 秒开始截取 WAV 到临时文件，返回 (路径, 剩余时长秒)。
+    def render_clip(self, wav: Path, offset: float = 0.0,
+                    volume: float = 1.0) -> tuple[Path, float]:
+        """从 offset 秒起截取 WAV 并按 volume（0..1）缩放，返回 (路径, 剩余时长秒)。
 
-        winsound 不支持原生暂停 / 续播；暂停时记录位置，续播时从该位置起
-        播放一个临时切片即可，避免重新解码源音频。
+        winsound 不支持原生暂停 / 跳转 / 音量；暂停续播、进度条拖动与音量
+        调节都通过生成单个可覆盖的临时切片 ``{stem}-clip.wav`` 实现，
+        offset 为 0 且音量满值时直接使用原始解码 WAV。
         """
         wav = Path(wav)
         offset = max(0.0, float(offset or 0.0))
-        if offset <= 0.0:
+        try:
+            volume = max(0.0, min(1.0, float(volume)))
+        except (TypeError, ValueError):
+            volume = 1.0
+        pct = int(round(volume * 100))
+        gain = pct / 100.0
+        if offset <= 0.0 and pct >= 100:
             return wav, self.wav_duration(wav)
+        ms = int(round(offset * 1000))
+        target = wav.parent / f"{wav.stem}-clip.wav"
+        spec = (wav, ms, pct)
+        if self._clip_spec == spec and target.is_file():
+            return target, self._clip_duration
         try:
             with wave.open(str(wav), "rb") as wf:
                 rate = wf.getframerate() or 44100
@@ -146,48 +163,60 @@ class AudioPreview:
                 remaining = total - start
                 if remaining <= 0:
                     raise PreviewError("decode", "offset beyond end of audio")
-                target = wav.parent / f"{wav.stem}-resume-{int(round(offset * 1000))}.wav"
-                if not target.is_file():
-                    tmp = target.with_suffix(".tmp.wav")
-                    wf.setpos(start)
-                    copied = 0
-                    frame_bytes = max(1, channels * width)
-                    try:
-                        with wave.open(str(tmp), "wb") as out:
-                            out.setnchannels(channels)
-                            out.setsampwidth(width)
-                            out.setframerate(rate)
-                            # 分块复制，避免长音频暂停 / 续播时占用大量内存
-                            while copied < remaining:
-                                chunk = wf.readframes(min(65536, remaining - copied))
-                                if not chunk:
-                                    break
-                                out.writeframes(chunk)
-                                copied += len(chunk) // frame_bytes
-                        if copied <= 0:
-                            raise PreviewError("decode", "offset beyond end of audio")
-                        os.replace(tmp, target)
-                    except PreviewError:
-                        raise
-                    except (OSError, wave.Error) as exc:
-                        raise PreviewError("decode", str(exc)) from exc
-                    finally:
-                        if tmp.exists():
-                            try:
-                                tmp.unlink()
-                            except OSError:
-                                pass
-                    remaining = copied
-                return target, remaining / float(rate)
+                tmp = target.with_suffix(".tmp.wav")
+                wf.setpos(start)
+                copied = 0
+                frame_bytes = max(1, channels * width)
+                try:
+                    with wave.open(str(tmp), "wb") as out:
+                        out.setnchannels(channels)
+                        out.setsampwidth(width)
+                        out.setframerate(rate)
+                        # 分块复制，避免长音频暂停 / 续播 / 拖动进度时占用大量内存
+                        while copied < remaining:
+                            chunk = wf.readframes(min(65536, remaining - copied))
+                            if not chunk:
+                                break
+                            frames_read = len(chunk) // frame_bytes
+                            if gain < 0.999 and width == 2:
+                                data = np.frombuffer(chunk, dtype="<i2").astype(np.float32) * gain
+                                chunk = np.clip(np.rint(data), -32768, 32767).astype("<i2").tobytes()
+                            out.writeframes(chunk)
+                            copied += frames_read
+                    if copied <= 0:
+                        raise PreviewError("decode", "offset beyond end of audio")
+                    os.replace(tmp, target)
+                except PreviewError:
+                    raise
+                except (OSError, wave.Error) as exc:
+                    raise PreviewError("decode", str(exc)) from exc
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
         except PreviewError:
             raise
         except (OSError, wave.Error, EOFError) as exc:
             raise PreviewError("decode", str(exc)) from exc
+        self._clip_spec = spec
+        self._clip_duration = copied / float(rate)
+        return target, self._clip_duration
 
-    def play(self, wav: Path, offset: float = 0.0) -> float:
-        """播放 wav（可从 offset 秒续播），返回本次实际播放时长秒。"""
+    @staticmethod
+    def _silence(ws) -> None:
+        try:
+            ws.PlaySound(None, 0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def play(self, wav: Path, offset: float = 0.0, volume: float = 1.0) -> float:
+        """播放 wav（可从 offset 秒续播、按 volume 缩放音量），返回本次播放时长秒。"""
         ws = self._winsound()
-        target, remaining = self.slice_from(wav, offset)
+        # 先停止上一段播放，避免覆盖切片文件时仍被 winsound 占用
+        self._silence(ws)
+        target, remaining = self.render_clip(wav, offset, volume)
         self._current = target
         flags = ws.SND_FILENAME | ws.SND_ASYNC | ws.SND_NODEFAULT
         try:
@@ -213,6 +242,8 @@ class AudioPreview:
     # ------------------------------------------------------------------ 清理
     def close(self) -> None:
         self.stop()
+        self._clip_spec = None
+        self._clip_duration = 0.0
         root = self._temp_root
         self._temp_root = None
         if root is not None and self._owns_temp:

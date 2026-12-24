@@ -62,33 +62,60 @@ def test_play_reports_unsupported_on_non_windows(tmp_path, monkeypatch):
     preview.stop()  # 不应抛错
 
 
-def test_slice_from_offset_creates_cached_resume_clip(tmp_path):
+def _pcm(path: Path):
+    import numpy as np
+    with wave.open(str(path), "rb") as wf:
+        return np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").copy()
+
+
+def test_render_clip_offset_and_volume_scaling(tmp_path):
+    import numpy as np
+
     src = write_wav(tmp_path / "src.wav", 44100, sine(44100 * 2, 44100))
     preview = audio_preview.AudioPreview(temp_root=tmp_path)
 
-    # offset 为 0 时直接使用原 WAV
-    same, duration = preview.slice_from(src, 0.0)
+    # offset 为 0 且音量满值：直接使用原 WAV
+    same, duration = preview.render_clip(src, 0.0, 1.0)
     assert same == src
     assert abs(duration - 2.0) < 0.03
 
-    clip, remaining = preview.slice_from(src, 0.75)
+    clip, remaining = preview.render_clip(src, 0.75, 1.0)
     assert clip != src and clip.is_file()
     assert abs(remaining - 1.25) < 0.03
     assert abs(preview.wav_duration(clip) - remaining) < 0.03
     with wave.open(str(clip), "rb") as wf:
         assert wf.getnframes() == int(round(remaining * 44100))
+    # 与源 WAV 从 0.75 秒起的 PCM 完全一致
+    raw = _pcm(src)
+    start = int(round(0.75 * 44100))
+    assert np.array_equal(_pcm(clip), raw[start:start + int(round(1.25 * 44100))])
 
-    # 同一偏移再次切片复用缓存，不重写文件
+    # 相同参数再次渲染复用同一个切片文件，不重写文件
     mtime = clip.stat().st_mtime_ns
-    clip2, remaining2 = preview.slice_from(src, 0.75)
+    clip2, remaining2 = preview.render_clip(src, 0.75, 1.0)
     assert clip2 == clip
     assert remaining2 == pytest.approx(remaining)
     assert clip.stat().st_mtime_ns == mtime
+
+    # 50% 音量覆盖同一个切片路径，幅值减半、时长完整
+    half, half_remaining = preview.render_clip(src, 0.0, 0.5)
+    assert half == clip
+    assert half_remaining == pytest.approx(2.0, abs=0.03)
+    scaled = _pcm(half)
+    assert len(scaled) == len(raw)
+    assert np.max(np.abs(scaled)) == pytest.approx(np.max(np.abs(raw)) * 0.5, rel=0.01)
+
+    # 0% 音量为静音但保持时长
+    mute, mute_remaining = preview.render_clip(src, 0.0, 0.0)
+    assert mute == clip
+    assert mute_remaining == pytest.approx(2.0, abs=0.03)
+    assert not np.any(_pcm(mute))
+
     assert not list(tmp_path.glob("*.tmp.wav"))
 
     # 超出结尾的偏移返回解码错误
     with pytest.raises(audio_preview.PreviewError) as exc:
-        preview.slice_from(src, 5.0)
+        preview.render_clip(src, 5.0, 1.0)
     assert exc.value.code == "decode"
 
 
@@ -107,7 +134,9 @@ class _FakeWinSound:
         self.played.append((name, flags))
 
 
-def test_play_with_offset_uses_resume_clip(tmp_path, monkeypatch):
+def test_play_applies_offset_and_volume(tmp_path, monkeypatch):
+    import numpy as np
+
     src = write_wav(tmp_path / "src.wav", 44100, sine(44100 * 2, 44100))
     preview = audio_preview.AudioPreview(temp_root=tmp_path / "preview")
     fake = _FakeWinSound()
@@ -115,11 +144,26 @@ def test_play_with_offset_uses_resume_clip(tmp_path, monkeypatch):
 
     remaining = preview.play(src, 0.5)
     assert abs(remaining - 1.5) < 0.03
-    played, flags = fake.played[0]
+    # play 会先发送停止信号，再异步播放切片
+    assert fake.played[0] == (None, 0)
+    played, flags = fake.played[-1]
     assert Path(played) != src
     assert flags == 7
     assert preview._current == Path(played)
     assert abs(preview.wav_duration(Path(played)) - remaining) < 0.03
+    del flags, played
+
+    # 50% 音量：切片覆盖为同一路径，幅值减半
+    remaining_half = preview.play(src, 0.0, 0.5)
+    assert abs(remaining_half - 2.0) < 0.03
+    half_path = Path(fake.played[-1][0])
+    assert half_path == preview._current
+    assert np.max(np.abs(_pcm(half_path))) == pytest.approx(
+        np.max(np.abs(_pcm(src))) * 0.5, rel=0.01)
+
+    # 满音量且从头播放：直接播放原始解码 WAV
+    preview.play(src)
+    assert fake.played[-1] == (str(src), 7)
 
     # PlaySound 失败时转成 play 错误并清空当前播放路径
     fake.error = RuntimeError("device busy")
