@@ -2,7 +2,7 @@
 param(
     [string]$FfmpegDir = ".",
     [string]$Python = "",
-    [string]$Version = "0.0.2",
+    [string]$Version = "0.0.3",
     [string]$InnoSetup = "",
     [switch]$SkipInstaller
 )

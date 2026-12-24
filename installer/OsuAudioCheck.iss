@@ -1,8 +1,8 @@
 ﻿; OsuAudioCheck Windows 安装包（Inno Setup 6）
-; 由 build.ps1 调用 ISCC.exe 编译，可通过 /DMyAppVersion=0.0.2 传入版本号。
+; 由 build.ps1 调用 ISCC.exe 编译，可通过 /DMyAppVersion=0.0.3 传入版本号。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.2"
+  #define MyAppVersion "0.0.3"
 #endif
 
 [Setup]

@@ -28,8 +28,8 @@
 
 👇
 
-[![Download Setup](https://img.shields.io/badge/Download-v0.0.2-blue)](https://github.com/YeLing11111/osu-audio-check-tool/releases/download/v0.0.2/OsuAudioCheck-Setup-0.0.2.exe)
-1. 从 GitHub Releases 下载 `OsuAudioCheck-Setup-0.0.2.exe`（或最新版本）。
+[![Download Setup](https://img.shields.io/badge/Download-v0.0.3-blue)](https://github.com/YeLing11111/osu-audio-check-tool/releases/download/v0.0.3/OsuAudioCheck-Setup-0.0.3.exe)
+1. 从 GitHub Releases 下载 `OsuAudioCheck-Setup-0.0.3.exe`（或最新版本）。
 2. 双击运行安装包。如果 Windows SmartScreen 提示“Windows 已保护你的电脑”，点击“更多信息”→“仍要运行”（安装包目前未做代码签名）。
 3. 按安装向导操作：
    - 选择安装模式：默认“仅为我安装”，不需要管理员权限；如需安装到公共目录，可选择“为所有用户安装”。
@@ -43,7 +43,7 @@
 - **静默安装 / 指定目录（可选）**：
 
   ```powershell
-  OsuAudioCheck-Setup-0.0.2.exe /VERYSILENT /DIR="D:\Apps\OsuAudioCheck"
+  OsuAudioCheck-Setup-0.0.3.exe /VERYSILENT /DIR="D:\Apps\OsuAudioCheck"
   ```
 
 - **卸载**：在 Windows“设置 → 应用 → 已安装的应用”中找到 OsuAudioCheck 卸载，或从开始菜单卸载。卸载会删除安装目录与快捷方式，但默认保留 `%APPDATA%\AudioCheckTool` 中的文件列表与语言设置；如需彻底清理请手动删除该目录。
@@ -75,12 +75,12 @@ dist\
 2. 在项目根目录（能看到 `build.ps1` 的目录）运行：
 
    ```powershell
-   .\build.ps1 -FfmpegDir "E:\tools\ffmpeg\bin" -Version "0.0.2"
+   .\build.ps1 -FfmpegDir "E:\tools\ffmpeg\bin" -Version "0.0.3"
    ```
 
-   - 脚本会自动安装 `requirements.txt` 依赖与 PyInstaller，然后用 PyInstaller 生成 `dist\OsuAudioCheck.exe` 并复制 `bin\`、`assets\`，最后调用 Inno Setup 生成 `dist\OsuAudioCheck-Setup-0.0.2.exe`。
+   - 脚本会自动安装 `requirements.txt` 依赖与 PyInstaller，然后用 PyInstaller 生成 `dist\OsuAudioCheck.exe` 并复制 `bin\`、`assets\`，最后调用 Inno Setup 生成 `dist\OsuAudioCheck-Setup-0.0.3.exe`。
    - `-FfmpegDir` 必须指向包含 `ffmpeg.exe` 和 `ffprobe.exe` 的目录（不是压缩包或上一级目录）。
-   - `-Version` 指定安装包版本号（默认 `0.0.2`）。
+   - `-Version` 指定安装包版本号（默认 `0.0.3`）。
    - `-Python` 指定使用的 Python（默认优先 `.venv\Scripts\python.exe`，否则用 `py`）。
    - `-InnoSetup` 指定 `ISCC.exe` 路径（默认自动查找常见安装位置和 `PATH`）。
    - `-SkipInstaller` 只生成免安装版 exe，不生成安装包。
