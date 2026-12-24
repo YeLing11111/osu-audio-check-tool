@@ -17,6 +17,7 @@
 - **外观与体验**：浅色 / 深色主题一键切换（初始跟随系统）、高分屏 DPI 适配、后台线程处理保持界面响应、自定义应用图标。
 - **跨会话记忆**：音频文件列表、界面语言选择与音频下载保存目录会自动保存，重新打开后恢复；Cookie 不会保存。
 
+<img width="1322" height="890" alt="image" src="https://github.com/user-attachments/assets/107d6bf7-f179-4473-b5ad-4469491fc3b1" />
 
 ## 安装（Windows 安装包）
 
